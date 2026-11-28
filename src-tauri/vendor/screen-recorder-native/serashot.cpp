@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 #include <thread>
+#include <atomic>
+extern std::atomic<int> serashot_finalize_stage;
 
 namespace {
 std::unique_ptr<RecordingManager> recorder;
@@ -86,7 +88,7 @@ extern "C" int serashot_record_start(const wchar_t* path, int x, int y, int widt
     HMONITOR selected = MonitorFromPoint(origin, MONITOR_DEFAULTTONULL);
     if (!selected || !GetMonitorInfoW(selected, &monitor) || monitor.rcMonitor.left != monitor_left || monitor.rcMonitor.top != monitor_top || x < 0 || y < 0 || static_cast<long long>(x) + width > static_cast<long long>(monitor.rcMonitor.right) - monitor.rcMonitor.left || static_cast<long long>(y) + height > static_cast<long long>(monitor.rcMonitor.bottom) - monitor.rcMonitor.top) return -2;
     try {
-        { std::lock_guard lock(state_mutex); finished = false; succeeded = false; started = false; failure.clear(); }
+        { std::lock_guard lock(state_mutex); finished = false; succeeded = false; started = false; failure.clear(); serashot_finalize_stage = 0; }
         auto next = std::make_unique<RecordingManager>();
         next->RecordingCompleteCallback = complete;
         next->RecordingFailedCallback = failed;
@@ -108,6 +110,9 @@ extern "C" int serashot_record_start(const wchar_t* path, int x, int y, int widt
         next->SetAudioOptions(audio);
         next->GetEncoderOptions()->SetVideoFps(fps);
         next->GetEncoderOptions()->SetVideoQuality(quality);
+        // Some hardware encoders start successfully but never finish the MP4.
+        // Prefer Media Foundation's software encoder for a predictable default.
+        next->GetEncoderOptions()->SetHardwareEncodingEnabled(false);
         next->GetEncoderOptions()->SetFixedFramerate(true);
         HRESULT result = next->BeginRecording(path);
         if (FAILED(result)) return static_cast<int>(result);
@@ -126,9 +131,28 @@ extern "C" int serashot_record_stop(wchar_t* error, int error_capacity) {
     if (!recorder) return -1;
     recorder->EndRecording();
     std::unique_lock lock(state_mutex);
-    if (!state_changed.wait_for(lock, std::chrono::seconds(30), [] { return finished; })) return -2;
+    if (!state_changed.wait_for(lock, std::chrono::seconds(30), [] { return finished; })) {
+        if (error && error_capacity > 0) {
+            int stage = serashot_finalize_stage.load();
+            const wchar_t* detail = L"stopping capture";
+            switch (stage) {
+                case 1: detail = L"calling the media writer to finalize"; break;
+                case 2: detail = L"waiting for the media writer to finalize"; break;
+                case 3: detail = L"shutting down the media sink"; break;
+                case 4: detail = L"waiting for the MP4 file"; break;
+                case 5: case 6: detail = L"stopping screen capture"; break;
+                case 7: detail = L"stopping audio capture"; break;
+                case 8: detail = L"completing recorder cleanup"; break;
+            }
+            _snwprintf_s(error, error_capacity, _TRUNCATE, L"Timed out %s. Try stopping again; the file may be incomplete.", detail);
+        }
+        return -2;
+    }
     bool ok = succeeded;
     if (!ok && error && error_capacity > 0) wcsncpy_s(error, error_capacity, failure.c_str(), _TRUNCATE);
-    lock.unlock(); recorder.reset();
+    lock.unlock();
+    // The callback has fired, but its task continuation may still be running.
+    recorder->WaitForCompletion();
+    recorder.reset();
     return ok ? 0 : -3;
 }

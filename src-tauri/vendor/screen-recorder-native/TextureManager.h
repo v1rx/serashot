@@ -4,7 +4,6 @@
 #include "DX.util.h"
 #include <unordered_map>
 
-using namespace std;
 
 class TextureManager
 {
@@ -53,19 +52,19 @@ private:
 	struct TextureDescHasher {
 		std::size_t operator()(const D3D11_TEXTURE2D_DESC &desc) const noexcept {
 			std::string temp =
-				to_string(desc.Format)
-				.append(to_string(desc.ArraySize))
-				.append(to_string(desc.BindFlags))
-				.append(to_string(desc.CPUAccessFlags))
-				.append(to_string(desc.Format))
-				.append(to_string(desc.Height))
-				.append(to_string(desc.MipLevels))
-				.append(to_string(desc.MiscFlags))
-				.append(to_string(desc.SampleDesc.Count))
-				.append(to_string(desc.SampleDesc.Quality))
-				.append(to_string(desc.Width))
-				.append(to_string(desc.Usage));
-			return hash<string>{}(temp);
+				std::to_string(desc.Format)
+				.append(std::to_string(desc.ArraySize))
+				.append(std::to_string(desc.BindFlags))
+				.append(std::to_string(desc.CPUAccessFlags))
+				.append(std::to_string(desc.Format))
+				.append(std::to_string(desc.Height))
+				.append(std::to_string(desc.MipLevels))
+				.append(std::to_string(desc.MiscFlags))
+				.append(std::to_string(desc.SampleDesc.Count))
+				.append(std::to_string(desc.SampleDesc.Quality))
+				.append(std::to_string(desc.Width))
+				.append(std::to_string(desc.Usage));
+			return std::hash<std::string>{}(temp);
 		};
 	};
 

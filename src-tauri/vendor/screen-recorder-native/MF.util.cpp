@@ -247,6 +247,7 @@ HRESULT EnumerateCaptureFormats(_In_ IMFMediaSource *pSource, _Out_ std::vector<
 	IMFStreamDescriptor *pSD = NULL;
 	IMFMediaTypeHandler *pHandler = NULL;
 	IMFMediaType *pType = NULL;
+	DWORD cTypes = 0;
 	*pMediaTypes = std::vector<IMFMediaType *>();
 
 
@@ -269,7 +270,6 @@ HRESULT EnumerateCaptureFormats(_In_ IMFMediaSource *pSource, _Out_ std::vector<
 		goto done;
 	}
 
-	DWORD cTypes = 0;
 	hr = pHandler->GetMediaTypeCount(&cTypes);
 	if (FAILED(hr))
 	{

@@ -33,7 +33,7 @@ public:
 		_items = v;
 	}
 	~ReleaseVectorOnExit() {
-		for each (T item in _items)
+		for (T item : _items)
 		{
 			SafeRelease(&item);
 		}

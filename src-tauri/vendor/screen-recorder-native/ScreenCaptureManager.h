@@ -58,7 +58,9 @@ private:
 	bool m_IsInitialFrameWriteComplete;
 	bool m_IsInitialOverlayWriteComplete;
 	bool m_IsCapturing;
+	bool m_HasStarted;
 	HANDLE m_TerminateThreadsEvent;
+	HANDLE m_ErrorEvent;
 	CRITICAL_SECTION m_CriticalSection;
 	std::shared_ptr<ENCODER_OPTIONS> m_EncoderOptions;
 	std::shared_ptr<OUTPUT_OPTIONS> m_OutputOptions;
@@ -68,11 +70,12 @@ private:
 
 	std::vector<CAPTURE_THREAD *> m_CaptureThreads;
 	std::vector<OVERLAY_THREAD *> m_OverlayThreads;
+	std::vector<RECORDING_SOURCE_DATA *> m_RecordingSourceData;
 
 	void Clean();
-	HRESULT WaitForThreadTermination();
+	HRESULT WaitForThreadTermination(DWORD timeout);
 	_Ret_maybenull_ CAPTURE_THREAD_DATA *GetCaptureDataForRect(RECT rect);
 	RECT GetSourceRect(_In_ SIZE canvasSize, _In_ RECORDING_SOURCE_DATA *pSource);
 	RECT GetOverlayRect(_In_ SIZE canvasSize, _In_ SIZE overlayTextureSize, _In_ RECORDING_OVERLAY *pOverlay);
-	HRESULT ScreenCaptureManager::InitializeRecordingSources(_In_ const std::vector<RECORDING_SOURCE_DATA *> &recordingSources, _In_opt_  HANDLE hErrorEvent);
+	HRESULT InitializeRecordingSources(_In_ const std::vector<RECORDING_SOURCE_DATA *> &recordingSources, _In_opt_  HANDLE hErrorEvent);
 };

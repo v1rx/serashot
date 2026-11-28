@@ -21,7 +21,7 @@ AudioManager::~AudioManager()
 	StopOptionsChangeListenerThread();
 	CloseHandle(m_OptionsListenerStopEvent);
 	DeleteCriticalSection(&m_CriticalSection);
-	for each (WASAPICapture * capture in m_AudioCaptures) {
+	for (WASAPICapture * capture : m_AudioCaptures) {
 		delete capture;
 	}
 	m_AudioCaptures = {};
@@ -60,7 +60,7 @@ void AudioManager::OnOptionsChanged() {
 	}
 }
 
-HRESULT AudioManager::Initialize(_In_ std::shared_ptr<AUDIO_OPTIONS> &audioOptions, TimelineManager *pTimelineManager)
+HRESULT AudioManager::Initialize(_In_ const std::shared_ptr<AUDIO_OPTIONS> &audioOptions, TimelineManager *pTimelineManager)
 {
 	HRESULT hr = S_OK;
 	m_AudioOptions = audioOptions;
@@ -74,7 +74,7 @@ HRESULT AudioManager::Initialize(_In_ std::shared_ptr<AUDIO_OPTIONS> &audioOptio
 
 bool const AudioManager::IsAnyAudioCapturesActive()
 {
-	for each (WASAPICapture * source in m_AudioCaptures)
+	for (WASAPICapture * source : m_AudioCaptures)
 	{
 		if (IsAudioCaptureActive(source)) {
 			return true;
@@ -93,7 +93,7 @@ bool AudioManager::IsAudioCaptureActive(WASAPICapture *source)
 
 void AudioManager::ClearRecordedBytes()
 {
-	for each (WASAPICapture * capture in m_AudioCaptures) {
+	for (WASAPICapture * capture : m_AudioCaptures) {
 		capture->ClearRecordedBytes();
 	}
 }
@@ -193,7 +193,7 @@ HRESULT AudioManager::ConfigureAudioCapture(bool startDeviceCapture) {
 	}
 	std::vector<AUDIO_SOURCE *> &captureSources = GetAudioOptions()->GetAudioSources();
 
-	for each (AUDIO_SOURCE * captureSource in captureSources)
+	for (AUDIO_SOURCE * captureSource : captureSources)
 	{
 		WASAPICapture *wasapiCapture = nullptr;
 
@@ -255,7 +255,7 @@ FRAME_AUDIO_DATA *AudioManager::GrabAudioSamples()
 	{
 		const std::lock_guard<std::mutex> lock(WASAPICapture::StaticMutex);
 		UINT64 requestedDuration100Nanos = GetNextAudioSampleDuration();
-		for each (WASAPICapture * capture in m_AudioCaptures)
+		for (WASAPICapture * capture : m_AudioCaptures)
 		{
 			if (capture->IsCapturing()) {
 				UINT64 qpcPos;
@@ -287,7 +287,7 @@ FRAME_AUDIO_DATA *AudioManager::GrabAudioSamples()
 INT64 AudioManager::GetNextAudioSampleDuration()
 {
 	INT64 lowestDuration100Nanos = 0;
-	for each (WASAPICapture * capture in m_AudioCaptures)
+	for (WASAPICapture * capture : m_AudioCaptures)
 	{
 		if (IsAudioCaptureActive(capture) && !capture->NeedSync()) {
 			INT64 duration = capture->GetQueuedDuration100Nanos();
@@ -298,7 +298,7 @@ INT64 AudioManager::GetNextAudioSampleDuration()
 	}
 	if (lowestDuration100Nanos == 0) {
 		INT64 duration100Nanos = m_TimelineManager->GetCurrentVideoFrameDuration();
-		for each (WASAPICapture * capture in m_AudioCaptures)
+		for (WASAPICapture * capture : m_AudioCaptures)
 		{
 			if (capture->IsCapturing() && capture->NeedSync()) {
 				if (lowestDuration100Nanos == 0 || duration100Nanos < lowestDuration100Nanos) {

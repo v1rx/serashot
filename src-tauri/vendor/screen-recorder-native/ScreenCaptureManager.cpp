@@ -7,6 +7,7 @@
 #include "ImageReader.h"
 #include "GifReader.h"
 #include <typeinfo>
+#include <exception>
 #include "DynamicWait.h"
 #include "Exception.h"
 
@@ -22,6 +23,7 @@ ScreenCaptureManager::ScreenCaptureManager() :
 	m_Device(nullptr),
 	m_DeviceContext(nullptr),
 	m_TerminateThreadsEvent(nullptr),
+	m_ErrorEvent(nullptr),
 	m_LastAcquiredFrameTimeStamp{},
 	m_OutputRect{},
 	m_SharedSurf(nullptr),
@@ -30,6 +32,7 @@ ScreenCaptureManager::ScreenCaptureManager() :
 	m_OverlayThreads{},
 	m_TextureManager(nullptr),
 	m_IsCapturing(false),
+	m_HasStarted(false),
 	m_OutputOptions(nullptr),
 	m_EncoderOptions(nullptr),
 	m_MouseOptions(nullptr),
@@ -44,8 +47,13 @@ ScreenCaptureManager::ScreenCaptureManager() :
 
 ScreenCaptureManager::~ScreenCaptureManager()
 {
-	if (m_IsCapturing) {
-		StopCapture();
+	// Startup can fail after creating some threads, and StopCapture can time
+	// out. In both cases those threads still own pointers into this object.
+	if (!m_CaptureThreads.empty() || !m_OverlayThreads.empty()) {
+		if (!SetEvent(m_TerminateThreadsEvent) || FAILED(WaitForThreadTermination(INFINITE))) {
+			// Returning would destroy memory that a live worker may still access.
+			std::terminate();
+		}
 	}
 	Clean();
 	DeleteCriticalSection(&m_CriticalSection);
@@ -81,14 +89,21 @@ HRESULT ScreenCaptureManager::StartCapture(_In_ const std::vector<RECORDING_SOUR
 {
 	EnterCriticalSection(&m_CriticalSection);
 	LeaveCriticalSectionOnExit leaveOnExit(&m_CriticalSection);
-	ResetEvent(m_TerminateThreadsEvent);
+	if (!m_TerminateThreadsEvent || m_HasStarted) {
+		return E_UNEXPECTED;
+	}
+	m_HasStarted = true;
+	// Workers may outlive the capture loop's original error-event handle.
+	if (hErrorEvent && !DuplicateHandle(GetCurrentProcess(), hErrorEvent, GetCurrentProcess(), &m_ErrorEvent, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+		return HRESULT_FROM_WIN32(GetLastError());
+	}
+	if (!ResetEvent(m_TerminateThreadsEvent)) return HRESULT_FROM_WIN32(GetLastError());
 	m_IsInitialFrameWriteComplete = false;
 
 	HRESULT hr = E_FAIL;
-	std::vector<RECORDING_SOURCE_DATA *> createdOutputs{};
-	RETURN_ON_BAD_HR(hr = CreateSharedSurf(sources, &createdOutputs, &m_OutputRect, &m_SharedSurf, &m_KeyMutex));
-	RETURN_ON_BAD_HR(hr = InitializeRecordingSources(createdOutputs, hErrorEvent));
-	RETURN_ON_BAD_HR(hr = InitializeOverlays(overlays, hErrorEvent));
+	RETURN_ON_BAD_HR(hr = CreateSharedSurf(sources, &m_RecordingSourceData, &m_OutputRect, &m_SharedSurf, &m_KeyMutex));
+	RETURN_ON_BAD_HR(hr = InitializeRecordingSources(m_RecordingSourceData, m_ErrorEvent));
+	RETURN_ON_BAD_HR(hr = InitializeOverlays(overlays, m_ErrorEvent));
 	m_IsCapturing = true;
 	return hr;
 }
@@ -123,25 +138,22 @@ HRESULT ScreenCaptureManager::InitializeRecordingSources(_In_ const std::vector<
 
 		threadData->RecordingSource = data;
 		RtlZeroMemory(&threadData->RecordingSource->DxRes, sizeof(DX_RESOURCES));
-		RETURN_ON_BAD_HR(hr = InitializeDx(nullptr, &threadData->RecordingSource->DxRes));
-
 		CAPTURE_THREAD *thread = new CAPTURE_THREAD();
 		thread->ThreadData = threadData;
+		m_CaptureThreads.push_back(thread);
+		RETURN_ON_BAD_HR(hr = InitializeDx(nullptr, &threadData->RecordingSource->DxRes));
 
 		DWORD ThreadId;
 		thread->ThreadHandle = CreateThread(nullptr, 0, CaptureThreadProc, threadData, 0, &ThreadId);
-		m_CaptureThreads.push_back(thread);
+		if (!thread->ThreadHandle) return HRESULT_FROM_WIN32(GetLastError());
 	}
 	if (sourceCount != 0) {
-		UINT startedEventHandleCount = static_cast<UINT>(startedEventHandles.size());
-		DWORD result = WaitForMultipleObjectsEx(startedEventHandleCount, startedEventHandles.data(), TRUE, INFINITE, FALSE);
-		if (result < WAIT_OBJECT_0 || result >= WAIT_OBJECT_0 + startedEventHandleCount) {
-			LOG_WARN("Failed to wait for overlay capture start");
+		for (HANDLE handle : startedEventHandles) {
+			if (WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0)
+				return HRESULT_FROM_WIN32(GetLastError());
 		}
-		for each (HANDLE handle in startedEventHandles)
-		{
-			CloseHandle(handle);
-		}
+		// Started-event handles remain owned by the thread data until all
+		// workers have terminated, including on partially failed startup.
 	}
 	return hr;
 }
@@ -181,12 +193,13 @@ HRESULT ScreenCaptureManager::InitializeOverlays(_In_ const std::vector<RECORDIN
 			threadData->TerminateThreadsEvent = m_TerminateThreadsEvent;
 			threadData->RecordingOverlay = new RECORDING_OVERLAY_DATA(overlay);
 			RtlZeroMemory(&threadData->RecordingOverlay->DxRes, sizeof(DX_RESOURCES));
-			RETURN_ON_BAD_HR(hr = InitializeDx(nullptr, &threadData->RecordingOverlay->DxRes));
 			OVERLAY_THREAD *thread = new OVERLAY_THREAD();
 			thread->ThreadData = threadData;
+			m_OverlayThreads.push_back(thread);
+			RETURN_ON_BAD_HR(hr = InitializeDx(nullptr, &threadData->RecordingOverlay->DxRes));
 			DWORD ThreadId;
 			thread->ThreadHandle = CreateThread(nullptr, 0, OverlayCaptureThreadProc, threadData, 0, &ThreadId);
-			m_OverlayThreads.push_back(thread);
+			if (!thread->ThreadHandle) return HRESULT_FROM_WIN32(GetLastError());
 		}
 		else {
 			if (!hErrorEvent) {
@@ -196,15 +209,11 @@ HRESULT ScreenCaptureManager::InitializeOverlays(_In_ const std::vector<RECORDIN
 	}
 	if (startedEventHandles.size() > 0)
 	{
-		UINT startedEventHandleCount = static_cast<UINT>(startedEventHandles.size());
-		DWORD result = WaitForMultipleObjectsEx(startedEventHandleCount, startedEventHandles.data(), TRUE, INFINITE, FALSE);
-		if (result < WAIT_OBJECT_0 || result >= WAIT_OBJECT_0 + startedEventHandleCount) {
-			LOG_WARN("Failed to wait for overlay capture start");
+		for (HANDLE handle : startedEventHandles) {
+			if (WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0)
+				return HRESULT_FROM_WIN32(GetLastError());
 		}
-		for each (HANDLE handle in startedEventHandles)
-		{
-			CloseHandle(handle);
-		}
+		// Handles are released only after the corresponding threads exit.
 	}
 	return hr;
 }
@@ -219,8 +228,8 @@ HRESULT ScreenCaptureManager::StopCapture()
 		LOG_ERROR("Could not terminate capture threads");
 		return E_FAIL;
 	}
-	HRESULT hr = WaitForThreadTermination();
-	m_IsCapturing = false;
+	HRESULT hr = WaitForThreadTermination(5000);
+	if (SUCCEEDED(hr)) m_IsCapturing = false;
 	return hr;
 }
 
@@ -305,14 +314,18 @@ HRESULT ScreenCaptureManager::AcquireNextFrame(_In_  INT64 timeUntilNextFrame100
 		hr = m_KeyMutex->AcquireSync(1, syncTimeout);
 		if (token.is_canceled()) {
 			LOG_DEBUG("AcquireNextFrame was cancelled");
-			hr = S_FALSE;
-			break;
+			// AcquireSync can time out while stop is requested. Only release a
+			// mutex we actually own, and do not copy the shared surface without it.
+			if (hr == S_OK) m_KeyMutex->ReleaseSync(0);
+			return S_FALSE;
 		}
 
 		if (hr == static_cast<HRESULT>(WAIT_TIMEOUT)) {
 			if (!ShouldDelay()) {
 				hr = m_KeyMutex->AcquireSync(0, 0);
-				if (SUCCEEDED(hr)) {
+				// WAIT_TIMEOUT is a positive value, so SUCCEEDED is not a
+				// valid ownership check for a keyed mutex.
+				if (hr == S_OK) {
 					hr = m_KeyMutex->ReleaseSync(1);
 					syncTimeout = 0;
 				}
@@ -389,15 +402,13 @@ void ScreenCaptureManager::Clean()
 	}
 	RtlZeroMemory(&m_PtrInfo, sizeof(m_PtrInfo));
 
-	for each (CAPTURE_THREAD * threadObject in m_CaptureThreads)
+	for (CAPTURE_THREAD * threadObject : m_CaptureThreads)
 	{
 		if (threadObject->ThreadHandle) {
 			CloseHandle(threadObject->ThreadHandle);
 		}
 		if (threadObject->ThreadData) {
-			CleanDx(&threadObject->ThreadData->RecordingSource->DxRes);
-			delete threadObject->ThreadData->RecordingSource;
-			threadObject->ThreadData->RecordingSource = nullptr;
+			if (threadObject->ThreadData->StartedEvent) CloseHandle(threadObject->ThreadData->StartedEvent);
 			delete threadObject->ThreadData->ThreadResult;
 			threadObject->ThreadData->ThreadResult = nullptr;
 			delete threadObject->ThreadData;
@@ -406,14 +417,20 @@ void ScreenCaptureManager::Clean()
 		delete threadObject;
 	}
 	m_CaptureThreads.clear();
+	for (RECORDING_SOURCE_DATA *data : m_RecordingSourceData) {
+		CleanDx(&data->DxRes);
+		delete data;
+	}
+	m_RecordingSourceData.clear();
 
 
-	for each (OVERLAY_THREAD * threadObject in m_OverlayThreads)
+	for (OVERLAY_THREAD * threadObject : m_OverlayThreads)
 	{
 		if (threadObject->ThreadHandle) {
 			CloseHandle(threadObject->ThreadHandle);
 		}
 		if (threadObject->ThreadData) {
+			if (threadObject->ThreadData->StartedEvent) CloseHandle(threadObject->ThreadData->StartedEvent);
 			CleanDx(&threadObject->ThreadData->RecordingOverlay->DxRes);
 			delete threadObject->ThreadData->RecordingOverlay;
 			threadObject->ThreadData->RecordingOverlay = nullptr;
@@ -426,46 +443,44 @@ void ScreenCaptureManager::Clean()
 	}
 	m_OverlayThreads.clear();
 
-	CloseHandle(m_TerminateThreadsEvent);
+	if (m_ErrorEvent) CloseHandle(m_ErrorEvent);
+	if (m_TerminateThreadsEvent) CloseHandle(m_TerminateThreadsEvent);
 }
 
 //
 // Waits for all spawned threads to terminate
 //
-HRESULT ScreenCaptureManager::WaitForThreadTermination()
+HRESULT ScreenCaptureManager::WaitForThreadTermination(DWORD timeout)
 {
 	LOG_TRACE("Waiting for capture thread termination..");
-	UINT overlayCount = static_cast<UINT>(m_OverlayThreads.size());
-	if (overlayCount > 0) {
-		std::vector<HANDLE> threadHandles{};
-		for (OVERLAY_THREAD *obj : m_OverlayThreads) {
-			threadHandles.push_back(obj->ThreadHandle);
+	const ULONGLONG start = GetTickCount64();
+	auto waitForThread = [&](HANDLE handle) -> HRESULT {
+		if (!handle) return S_OK; // CreateThread failed; this worker never ran.
+		DWORD remaining = INFINITE;
+		if (timeout != INFINITE) {
+			const ULONGLONG elapsed = GetTickCount64() - start;
+			remaining = elapsed >= timeout ? 0 : timeout - static_cast<DWORD>(elapsed);
 		}
-		if (WaitForMultipleObjects(overlayCount, threadHandles.data(), TRUE, 5000) == WAIT_TIMEOUT) {
-			LOG_ERROR(L"Timeout in overlay capture thread termination");
-			return E_FAIL;
-		}
+		const DWORD result = WaitForSingleObject(handle, remaining);
+		if (result == WAIT_OBJECT_0) return S_OK;
+		if (result == WAIT_TIMEOUT) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+		return result == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_UNEXPECTED;
+	};
+	for (OVERLAY_THREAD *thread : m_OverlayThreads) {
+		const HRESULT hr = waitForThread(thread->ThreadHandle);
+		if (FAILED(hr)) return hr;
 	}
-
-	UINT sourceCount = static_cast<UINT>(m_CaptureThreads.size());
-	if (sourceCount > 0) {
-		std::vector<HANDLE> threadHandles{};
-		for (CAPTURE_THREAD *obj : m_CaptureThreads) {
-			threadHandles.push_back(obj->ThreadHandle);
-		}
-		if (WaitForMultipleObjects(sourceCount, threadHandles.data(), TRUE, 5000) == WAIT_TIMEOUT) {
-			LOG_ERROR(L"Timeout in capture thread termination");
-			return E_FAIL;
-		}
+	for (CAPTURE_THREAD *thread : m_CaptureThreads) {
+		const HRESULT hr = waitForThread(thread->ThreadHandle);
+		if (FAILED(hr)) return hr;
 	}
-
 	return S_OK;
 }
 
 _Ret_maybenull_ CAPTURE_THREAD_DATA *ScreenCaptureManager::GetCaptureDataForRect(RECT rect)
 {
 	POINT pt{ rect.left,rect.top };
-	for each (CAPTURE_THREAD * threadObject in m_CaptureThreads)
+	for (CAPTURE_THREAD * threadObject : m_CaptureThreads)
 	{
 		if (PtInRect(&threadObject->ThreadData->RecordingSource->FrameCoordinates, pt)) {
 			return threadObject->ThreadData;
@@ -484,13 +499,13 @@ RECT ScreenCaptureManager::GetSourceRect(_In_ SIZE canvasSize, _In_ RECORDING_SO
 
 bool ScreenCaptureManager::IsUpdatedFramesAvailable()
 {
-	for each (CAPTURE_THREAD * threadObject in m_CaptureThreads)
+	for (CAPTURE_THREAD * threadObject : m_CaptureThreads)
 	{
 		if (threadObject->ThreadData->LastUpdateTimeStamp.QuadPart > m_LastAcquiredFrameTimeStamp.QuadPart) {
 			return true;
 		}
 	}
-	for each (OVERLAY_THREAD * threadObject in m_OverlayThreads)
+	for (OVERLAY_THREAD * threadObject : m_OverlayThreads)
 	{
 		if (threadObject->ThreadData && threadObject->ThreadData->LastUpdateTimeStamp.QuadPart > m_LastAcquiredFrameTimeStamp.QuadPart) {
 			return true;
@@ -503,7 +518,7 @@ bool ScreenCaptureManager::IsInitialFrameWriteComplete()
 {
 	if (m_IsInitialFrameWriteComplete)
 		return true;
-	for each (CAPTURE_THREAD * threadObject in m_CaptureThreads)
+	for (CAPTURE_THREAD * threadObject : m_CaptureThreads)
 	{
 		if (threadObject->ThreadData && threadObject->ThreadData->TotalUpdatedFrameCount == 0) {
 			//If any of the recordings have not yet written a frame, we return and wait for them.
@@ -518,7 +533,7 @@ bool ScreenCaptureManager::IsInitialOverlayWriteComplete()
 {
 	if (m_IsInitialOverlayWriteComplete)
 		return true;
-	for each (OVERLAY_THREAD * threadObject in m_OverlayThreads)
+	for (OVERLAY_THREAD * threadObject : m_OverlayThreads)
 	{
 		if (threadObject->ThreadData && threadObject->ThreadData->RecordingOverlay) {
 			if (!FAILED(threadObject->ThreadData->ThreadResult->RecordingResult) && threadObject->ThreadData->LastUpdateTimeStamp.QuadPart == 0) {
@@ -535,7 +550,7 @@ UINT ScreenCaptureManager::GetUpdatedSourceCount()
 {
 	int updatedFrameCount = 0;
 
-	for each (CAPTURE_THREAD * threadObject in m_CaptureThreads)
+	for (CAPTURE_THREAD * threadObject : m_CaptureThreads)
 	{
 		if (threadObject->ThreadData && threadObject->ThreadData->LastUpdateTimeStamp.QuadPart > m_LastAcquiredFrameTimeStamp.QuadPart) {
 			updatedFrameCount++;
@@ -548,7 +563,7 @@ UINT ScreenCaptureManager::GetUpdatedOverlayCount()
 {
 	int updatedFrameCount = 0;
 
-	for each (OVERLAY_THREAD * thread in m_OverlayThreads)
+	for (OVERLAY_THREAD * thread : m_OverlayThreads)
 	{
 		if (thread->ThreadData && thread->ThreadData->LastUpdateTimeStamp.QuadPart > m_LastAcquiredFrameTimeStamp.QuadPart) {
 			updatedFrameCount++;
@@ -560,7 +575,7 @@ UINT ScreenCaptureManager::GetUpdatedOverlayCount()
 void ScreenCaptureManager::InvalidateCaptureSources()
 {
 	m_IsInitialFrameWriteComplete = false;
-	for each (CAPTURE_THREAD * threadObject in m_CaptureThreads)
+	for (CAPTURE_THREAD * threadObject : m_CaptureThreads)
 	{
 		threadObject->ThreadData->TotalUpdatedFrameCount = 0;
 		if (threadObject->ThreadData) {
@@ -572,11 +587,11 @@ void ScreenCaptureManager::InvalidateCaptureSources()
 std::vector<CAPTURE_RESULT *> ScreenCaptureManager::GetCaptureResults()
 {
 	std::vector<CAPTURE_RESULT *> results;
-	for each (CAPTURE_THREAD_DATA threadData in GetCaptureThreadData())
+	for (CAPTURE_THREAD_DATA threadData : GetCaptureThreadData())
 	{
 		results.push_back(threadData.ThreadResult);
 	}
-	for each (OVERLAY_THREAD_DATA threadData in GetOverlayThreadData())
+	for (OVERLAY_THREAD_DATA threadData : GetOverlayThreadData())
 	{
 		results.push_back(threadData.ThreadResult);
 	}
@@ -586,7 +601,7 @@ std::vector<CAPTURE_RESULT *> ScreenCaptureManager::GetCaptureResults()
 std::vector<CAPTURE_THREAD_DATA> ScreenCaptureManager::GetCaptureThreadData()
 {
 	std::vector<CAPTURE_THREAD_DATA> threadData;
-	for each (CAPTURE_THREAD * threadObject in m_CaptureThreads)
+	for (CAPTURE_THREAD * threadObject : m_CaptureThreads)
 	{
 		threadData.push_back(*threadObject->ThreadData);
 	}
@@ -596,7 +611,7 @@ std::vector<CAPTURE_THREAD_DATA> ScreenCaptureManager::GetCaptureThreadData()
 std::vector<OVERLAY_THREAD_DATA> ScreenCaptureManager::GetOverlayThreadData()
 {
 	std::vector<OVERLAY_THREAD_DATA> threadData;
-	for each (OVERLAY_THREAD * threadObject in m_OverlayThreads)
+	for (OVERLAY_THREAD * threadObject : m_OverlayThreads)
 	{
 		threadData.push_back(*threadObject->ThreadData);
 	}
@@ -668,7 +683,7 @@ HRESULT ScreenCaptureManager::ProcessOverlays(_Inout_ ID3D11Texture2D *pCanvasTe
 	pCanvasTexture->GetDesc(&desc);
 	SIZE canvasSize = SIZE{ static_cast<LONG>(desc.Width),static_cast<LONG>(desc.Height) };
 
-	for each (OVERLAY_THREAD * threadObject in m_OverlayThreads)
+	for (OVERLAY_THREAD * threadObject : m_OverlayThreads)
 	{
 		if (threadObject->ThreadData) {
 			if (FAILED(threadObject->ThreadData->ThreadResult->RecordingResult) && !threadObject->ThreadData->ThreadResult->IsRecoverableError) {
@@ -707,7 +722,7 @@ HRESULT ScreenCaptureManager::CreateSharedSurf(_In_ const std::vector<RECORDING_
 	}
 
 	std::vector<RECT> outputRects{};
-	for each (auto &pair in validOutputs)
+	for (auto &pair : validOutputs)
 	{
 		if (validOutputs.size() == 1 && m_OutputOptions->GetFrameSize().has_value()) {
 			outputRects.push_back(RECT{ 0,0,m_OutputOptions->GetFrameSize().value().cx,m_OutputOptions->GetFrameSize().value().cy });
@@ -787,6 +802,7 @@ DWORD WINAPI CaptureThreadProc(_In_ void *Param)
 	_set_se_translator(ExceptionTranslator);
 	// Data passed in from thread creation
 	CAPTURE_THREAD_DATA *pData = static_cast<CAPTURE_THREAD_DATA *>(Param);
+	SetEvent(pData->StartedEvent);
 	RECORDING_SOURCE_DATA *pSourceData = pData->RecordingSource;
 	RECORDING_SOURCE *pSource = pSourceData->RecordingSource;
 
@@ -816,8 +832,6 @@ Start:
 			// D3D objects
 			CComPtr<ID3D11Texture2D> SharedSurf = nullptr;
 			CComPtr<IDXGIKeyedMutex> KeyMutex = nullptr;
-			SetEvent(pData->StartedEvent);
-
 			if (WaitForSingleObjectEx(pData->TerminateThreadsEvent, 0, FALSE) == WAIT_OBJECT_0) {
 				hr = S_OK;
 				goto Exit;
@@ -996,13 +1010,14 @@ Start:
 				if (pSource->IsVideoCaptureEnabled.value_or(true)) {
 					RECT adjustedFrameCoordinates = pSourceData->FrameCoordinates;
 					if (pSourceData->RecordingSource->OutputSize.has_value()) {
-						adjustedFrameCoordinates = MakeRectEven(RECT
+						RECT resizedFrameCoordinates = RECT
 							{
 								pSourceData->FrameCoordinates.left,
 								pSourceData->FrameCoordinates.top,
 								pSourceData->FrameCoordinates.left + pSourceData->RecordingSource->OutputSize.value().cx,
 								pSourceData->FrameCoordinates.top + pSourceData->RecordingSource->OutputSize.value().cy
-							});
+							};
+						adjustedFrameCoordinates = MakeRectEven(resizedFrameCoordinates);
 					}
 
 					if (isSourceDirty) {
@@ -1093,6 +1108,7 @@ DWORD WINAPI OverlayCaptureThreadProc(_In_ void *Param) {
 	_set_se_translator(ExceptionTranslator);
 	// Data passed in from thread creation
 	OVERLAY_THREAD_DATA *pData = static_cast<OVERLAY_THREAD_DATA *>(Param);
+	SetEvent(pData->StartedEvent);
 
 	RECORDING_OVERLAY_DATA *pOverlayData = pData->RecordingOverlay;
 	RECORDING_OVERLAY *pOverlay = pOverlayData->RecordingOverlay;
@@ -1121,8 +1137,6 @@ Start:
 			CComPtr<ID3D11Texture2D> pCurrentFrame = nullptr;
 			CComPtr<ID3D11Texture2D> SharedSurf = nullptr;
 			CComPtr<IDXGIKeyedMutex> KeyMutex = nullptr;
-
-			SetEvent(pData->StartedEvent);
 
 			if (WaitForSingleObjectEx(pData->TerminateThreadsEvent, 0, FALSE) == WAIT_OBJECT_0) {
 				hr = S_OK;

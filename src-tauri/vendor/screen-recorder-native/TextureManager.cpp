@@ -5,6 +5,7 @@
 #include "cleanup.h"
 
 using namespace DirectX;
+using namespace std;
 
 TextureManager::TextureManager() :
 	m_Device(nullptr),

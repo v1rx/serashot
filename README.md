@@ -46,10 +46,10 @@ Settings and upload history are stored locally using Windows data protection. SF
 ### Requirements
 
 - Windows x64 and the Microsoft Edge WebView2 runtime.
-- Rust and Cargo with the x64 Windows MSVC toolchain.
-- Visual Studio or Visual Studio Build Tools with **Desktop development with C++**, MSBuild, a Windows SDK, and the **C++ ATL** component for the installed toolset.
+- Rust and Cargo with the `x86_64-pc-windows-msvc` toolchain.
+- Visual Studio or Visual Studio Build Tools with **Desktop development with C++**, MSBuild, the MSVC x64 tools, a Windows SDK, and the **C++ ATL** component for the installed toolset.
 
-The build script uses `vswhere` to locate a Visual Studio installation with ATL and builds the bundled native recorder with MSBuild. Frontend assets are included in the repository; there is no separate frontend build step.
+The build script uses `vswhere` to locate a Visual Studio installation with the required components and builds the bundled native recorder with MSBuild. Frontend assets are included in the repository; there is no separate frontend build step.
 
 ### Build
 
@@ -61,10 +61,19 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --locked
 
 The executable is written to `src-tauri\target\release\serashot.exe`.
 
-### MSVC coroutine build error
+### Tests
 
-Some newer MSVC versions report `STL1011` while compiling the recorder's experimental coroutine header. The current source already defines `_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS` in the recorder project, so no extra compiler flag is needed. If you see this error, update your checkout to include commit `f9e0853` (or a newer revision) and build again. This is a compatibility measure for the existing recorder code, not a migration to standard C++ coroutines.
+Run the regular tests with `cargo test --locked` from `src-tauri`. If Cargo cannot find the linker, open a fresh x64 Native Tools Command Prompt for the Visual Studio installation with the C++ and ATL components, then run the build or tests there. This also avoids using stale compiler paths left by an older developer prompt.
+
+The ignored native recording tests exercise real desktop recordings with and without audio. They need an interactive Windows desktop, an audio output device, and `ffmpeg` and `ffprobe` on `PATH`; those tools are only required for the tests, not for running Serashot. The tests capture a small area of the display under the cursor and play a system sound. Run them sequentially with:
+
+```powershell
+cargo test --locked native_recording_ -- --ignored --test-threads=1 --nocapture
+```
 
 ## Technology
 
 Serashot is built with Tauri and Rust. Region recording uses ScreenRecorderLib, DirectX Desktop Duplication, WASAPI, and Windows Media Foundation; SFTP uses libssh2. The ScreenRecorderLib license is included in [`src-tauri/vendor/screen-recorder-native/LICENSE`](src-tauri/vendor/screen-recorder-native/LICENSE).
+
+Recording uses software video encoding by default to avoid hardware encoder compatibility issues. This can use more CPU, especially at higher resolutions and frame rates.
+Region recording currently requires Windows 10 version 2004 (build 19041) or newer for the capture-excluded recording outline.

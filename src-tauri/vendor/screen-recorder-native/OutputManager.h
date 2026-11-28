@@ -40,7 +40,7 @@ public:
 		_In_ ID3D11DeviceContext *pDeviceContext,
 		_In_ ID3D11Device *pDevice,
 		_In_ TimelineManager *pTimelineManager,
-		_In_ std::shared_ptr<ENCODER_OPTIONS> &pEncoderOptions,
+		_In_ const std::shared_ptr<ENCODER_OPTIONS> &pEncoderOptions,
 		_In_ std::shared_ptr<AUDIO_OPTIONS> pAudioOptions,
 		_In_ std::shared_ptr<SNAPSHOT_OPTIONS> pSnapshotOptions,
 		_In_ std::shared_ptr<OUTPUT_OPTIONS> pOutputOptions);
@@ -52,11 +52,6 @@ public:
 	HRESULT WriteFrameToImage(_In_ ID3D11Texture2D *pAcquiredDesktopImage, _In_ std::wstring filePath);
 	HRESULT WriteFrameToImage(_In_ ID3D11Texture2D *pAcquiredDesktopImage, _In_ IStream *pStream);
 	inline nlohmann::fifo_map<std::wstring, int> GetFrameDelays() { return m_FrameDelays; }
-	inline void FlushSinkWriter() {
-		if (m_SinkWriter) {
-			m_SinkWriter->Flush(m_VideoStreamIndex);
-		}
-	}
 private:
 	ID3D11DeviceContext *m_DeviceContext = nullptr;
 	ID3D11Device *m_Device = nullptr;
