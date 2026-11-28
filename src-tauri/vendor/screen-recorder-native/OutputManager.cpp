@@ -3,9 +3,13 @@
 #include <ppltasks.h> 
 #include <concrt.h>
 #include <filesystem>
+#include <atomic>
 #include "LogMediaType.h"
 using namespace std;
 using namespace concurrency;
+
+// Exposed to the recorder wrapper so a stop timeout identifies the blocked stage.
+std::atomic<int> serashot_finalize_stage{0};
 
 OutputManager::OutputManager() :
 	m_Device(nullptr),
@@ -43,7 +47,7 @@ HRESULT OutputManager::Initialize(
 	_In_ ID3D11DeviceContext *pDeviceContext,
 	_In_ ID3D11Device *pDevice,
 	_In_ TimelineManager *pTimelineManager,
-	_In_ std::shared_ptr<ENCODER_OPTIONS> &pEncoderOptions,
+	_In_ const std::shared_ptr<ENCODER_OPTIONS> &pEncoderOptions,
 	_In_ std::shared_ptr<AUDIO_OPTIONS> pAudioOptions,
 	_In_ std::shared_ptr<SNAPSHOT_OPTIONS> pSnapshotOptions,
 	_In_ std::shared_ptr<OUTPUT_OPTIONS> pOutputOptions)
@@ -98,6 +102,7 @@ HRESULT OutputManager::BeginRecording(_In_ std::wstring outputPath, _In_ SIZE vi
 			nullptr,
 			&pStream
 		);
+		RETURN_ON_BAD_HR(hr);
 		RECT inputMediaFrameRect = RECT{ 0,0,videoOutputFrameSize.cx,videoOutputFrameSize.cy };
 		CComPtr<IMFByteStream> mfByteStream = nullptr;
 		RETURN_ON_BAD_HR(hr = MFCreateMFByteStreamOnStream(pStream, &mfByteStream));
@@ -139,28 +144,40 @@ HRESULT OutputManager::FinalizeRecording()
 	HRESULT finalizeResult = S_OK;
 	if (m_SinkWriter) {
 
+		serashot_finalize_stage = 1;
 		finalizeResult = m_SinkWriter->Finalize();
 		if (SUCCEEDED(finalizeResult) && m_FinalizeEvent) {
-			WaitForSingleObject(m_FinalizeEvent, INFINITE);
+			serashot_finalize_stage = 2;
+			DWORD waitResult = WaitForSingleObject(m_FinalizeEvent, INFINITE);
+			if (waitResult == WAIT_OBJECT_0 && m_CallBack) {
+				finalizeResult = static_cast<CMFSinkWriterCallback *>(m_CallBack.p)->FinalizeStatus();
+			} else if (waitResult == WAIT_FAILED) {
+				finalizeResult = HRESULT_FROM_WIN32(GetLastError());
+			} else {
+				finalizeResult = E_UNEXPECTED;
+			}
 		}
 		if (FAILED(finalizeResult)) {
 			LOG_ERROR("Failed to finalize sink writer");
 		}
 		//Dispose of MPEG4MediaSink 
+		serashot_finalize_stage = 3;
 		IMFMediaSink *pSink;
 		if (SUCCEEDED(m_SinkWriter->GetServiceForStream(MF_SINK_WRITER_MEDIASINK, GUID_NULL, IID_PPV_ARGS(&pSink)))) {
 			//Release the sink writer before calling Shutdown on the media sink. 
 			//https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-mfcreatesinkwriterfrommediasink
 			m_SinkWriter.Release();
-			finalizeResult = pSink->Shutdown();
+			HRESULT shutdownResult = pSink->Shutdown();
+			if (SUCCEEDED(finalizeResult)) finalizeResult = shutdownResult;
 			SafeRelease(&pSink);
-			if (FAILED(finalizeResult)) {
+			if (FAILED(shutdownResult)) {
 				LOG_ERROR("Failed to shut down IMFMediaSink");
 			}
 			else {
 				LOG_DEBUG("Shut down IMFMediaSink");
 			}
 		};
+		serashot_finalize_stage = 4;
 		if (!m_OutputFullPath.empty()) {
 			bool isFileAvailable = false;
 			for (int i = 0; i < 10; i++) {
@@ -180,6 +197,7 @@ HRESULT OutputManager::FinalizeRecording()
 		}
 	}
 	GetTimelineManager()->StopMediaClock();
+	serashot_finalize_stage = 5;
 	return finalizeResult;
 }
 

@@ -17,7 +17,6 @@
 #include "DynamicWait.h"
 #include "HighresTimer.h"
 #include "TimelineManager.h"
-#include "Concurrency.util.h"
 
 #pragma comment(lib, "dxguid.lib")
 #pragma comment(lib, "D3D11.lib")
@@ -37,6 +36,7 @@ using namespace concurrency;
 using namespace DirectX;
 using namespace winrt::Windows::Graphics::DirectX;
 using namespace winrt::Windows::Graphics::Capture;
+extern std::atomic<int> serashot_finalize_stage;
 #if _DEBUG
 static std::mutex m_DxDebugMutex{};
 bool isLoggingEnabled = true;
@@ -152,13 +152,14 @@ HRESULT RecordingManager::ConfigureOutputDir(_In_ std::wstring path, _Out_ std::
 			if (!dir.empty() && dir.back() != '\\')
 				dir += '\\';
 		}
-		LPWSTR directory = (LPWSTR)dir.c_str();
-		PathRemoveFileSpecW(directory);
+		// PathRemoveFileSpecW mutates its argument; c_str() is read-only.
+		if (PathRemoveFileSpecW(dir.data())) dir.resize(wcslen(dir.c_str()));
+		else dir = L".";
 		std::error_code ec;
-		if (std::filesystem::exists(directory) || std::filesystem::create_directories(directory, ec))
+		if (std::filesystem::is_directory(dir, ec) || std::filesystem::create_directories(dir, ec))
 		{
 			LOG_DEBUG(L"Video output folder is ready");
-			m_OutputFolder = directory;
+			m_OutputFolder = dir;
 		}
 		else
 		{
@@ -286,31 +287,34 @@ HRESULT RecordingManager::BeginRecording(_In_opt_ std::wstring path, _In_opt_ IS
 	}
 	if (m_TaskWrapperImpl->m_RecordTaskActive.exchange(true))
 	{
-		auto guarded = cancel_after_timeout(m_TaskWrapperImpl->m_RecordTask, m_TaskWrapperImpl->m_RecordTaskCts, 1000 /* ms */);
-		try {
-			guarded.get();
-		}
-		catch (const task_canceled &) {
-			// timed out
-			return E_FAIL;
-		}
+		// The previous task is still finalizing. Do not cancel it or start
+		// another one that would share its state and resources.
+		m_IsRecording = false;
+		return E_FAIL;
 	}
 
 	HRESULT hr;
 	wstring errorText;
 	if (!CheckDependencies(&errorText)) {
 		LOG_ERROR(L"%ls", errorText);
+		m_IsRecording = false;
+		m_TaskWrapperImpl->m_RecordTaskActive = false;
 		SetRecordingCompleteStatus(REC_RESULT(E_FAIL, errorText));
 		return E_FAIL;
 	}
 	if (FAILED(hr = ConfigureOutputDir(path, &errorText))) {
+		m_IsRecording = false;
+		m_TaskWrapperImpl->m_RecordTaskActive = false;
 		if (RecordingFailedCallback != nullptr)
 			SetRecordingCompleteStatus(REC_RESULT(E_FAIL, errorText));
+		return hr;
 	}
 
 	if (m_RecordingSources.size() == 0) {
 		std::wstring error = L"No valid recording sources found in recorder parameters.";
 		LOG_ERROR("%ls", error.c_str());
+		m_IsRecording = false;
+		m_TaskWrapperImpl->m_RecordTaskActive = false;
 		SetRecordingCompleteStatus(REC_RESULT(E_FAIL, error));
 		return E_FAIL;
 	}
@@ -357,8 +361,10 @@ HRESULT RecordingManager::BeginRecording(_In_opt_ std::wstring path, _In_opt_ IS
 		return result;
 		}).then([this](concurrency::task<REC_RESULT> t)
 				{
+					serashot_finalize_stage = 6;
 					m_CaptureManager.reset(nullptr);
 					m_MouseManager.reset(nullptr);
+					serashot_finalize_stage = 7;
 					m_AudioManager.reset(nullptr);
 					m_TextureManager.reset(nullptr);
 					m_TimelineManager.reset(nullptr);
@@ -373,6 +379,7 @@ HRESULT RecordingManager::BeginRecording(_In_opt_ std::wstring path, _In_opt_ IS
 						LOG_ERROR(L"Exception in RecordTask");
 					}
 					CleanupDxResources();
+					serashot_finalize_stage = 8;
 					if (!m_IsDestructing) {
 						nlohmann::fifo_map<std::wstring, int> delays{};
 						if (m_OutputManager) {
@@ -390,6 +397,11 @@ void RecordingManager::EndRecording() {
 		m_TaskWrapperImpl->m_RecordTaskCts.cancel();
 		LOG_DEBUG(L"Stopped recording task");
 	}
+}
+void RecordingManager::WaitForCompletion() {
+	// The completion callback is invoked from the task continuation, before
+	// that continuation has finished using this RecordingManager instance.
+	m_TaskWrapperImpl->m_RecordTask.wait();
 }
 void RecordingManager::PauseRecording() {
 	if (m_IsRecording && !m_IsPaused.exchange(true)) {
@@ -588,23 +600,18 @@ REC_RESULT RecordingManager::StartRecorderLoop(_In_ const std::vector<RECORDING_
 				continue;
 			}
 		}
-		bool isFrameTimeout = false;
 		CAPTURED_FRAME capturedFrame{};
 		if (!m_IsPaused || IsAnySourcePreviewsActive()) {
 			// Get new frame
 			hr = m_CaptureManager->AcquireNextFrame(m_TimelineManager->GetTimeUntilNextFrame100Nanos(), MAX_FRAME_LENGTH_100_NANOS, token, &capturedFrame);
+			if (token.is_canceled()) {
+				hr = S_OK;
+				break;
+			}
 			if (SUCCEEDED(hr)) {
 				m_TimelineManager->OnVideoFrame();
 				if (capturedFrame.FrameUpdateCount > 0) {
 					m_RestartCaptureCount = 0;
-				}
-				else {
-					//On stale frames, periodically flush sink writer to avoid encoder hoarding memory.
-					if (m_TimelineManager->GetRenderedVideoFrameCount() % 100 == 0) {
-						LOG_TRACE("Flushed ID3D11DeviceContext");
-						isFrameTimeout = true;
-						m_OutputManager->FlushSinkWriter();
-					}
 				}
 				if (capturedFrame.PtrInfo) {
 					pPtrInfo = capturedFrame.PtrInfo.value();
@@ -775,7 +782,7 @@ HRESULT RecordingManager::RestartCapture(_In_ CAPTURE_RESULT result, _In_ const 
 
 bool RecordingManager::IsAnySourcePreviewsActive()
 {
-	for each (RECORDING_SOURCE * source in GetRecordingSources())
+	for (RECORDING_SOURCE * source : GetRecordingSources())
 	{
 		if (source->IsVideoFramePreviewEnabled.value_or(false) && source->HasRegisteredCallbacks()) {
 			return true;
@@ -936,7 +943,7 @@ bool RecordingManager::CheckDependencies(_Out_ std::wstring *error) const
 		result = false;
 	}
 	else {
-		for each (auto *source in m_RecordingSources)
+		for (auto *source : m_RecordingSources)
 		{
 			if (source->SourceApi.has_value() && source->SourceApi == RecordingSourceApi::DesktopDuplication && !IsWindows8OrGreater()) {
 				errorText = L"Desktop Duplication requires Windows 8 or greater.";
@@ -1022,7 +1029,7 @@ HRESULT RecordingManager::SaveTextureAsVideoSnapshot(_In_ ID3D11Texture2D *pText
 	return m_OutputManager->WriteFrameToImage(pProcessedTexture, pStream);
 }
 
-HRESULT RecordingManager::ProcessTexture(_In_ ID3D11Texture2D *pTexture, _Out_ ID3D11Texture2D **ppProcessedTexture, _In_opt_ std::optional<PTR_INFO> pPtrInfo = std::nullopt)
+HRESULT RecordingManager::ProcessTexture(_In_ ID3D11Texture2D *pTexture, _Out_ ID3D11Texture2D **ppProcessedTexture, _In_opt_ std::optional<PTR_INFO> pPtrInfo)
 {
 	*ppProcessedTexture = nullptr;
 	HRESULT hr = E_FAIL;

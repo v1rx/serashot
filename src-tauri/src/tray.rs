@@ -2,7 +2,7 @@ use tauri::{Manager,WindowEvent,menu::{Menu,MenuItem},tray::{TrayIconBuilder,Tra
 use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}};
 
 #[derive(Default)]
-pub struct UploadState { next:AtomicU64, active:Mutex<std::collections::BTreeMap<u64,ActiveUpload>>, cancel_item:Mutex<Option<MenuItem<tauri::Wry>>> }
+pub struct UploadState { next:AtomicU64, active:Mutex<std::collections::BTreeMap<u64,ActiveUpload>>, cancel_item:Mutex<Option<MenuItem<tauri::Wry>>>, recording_item:Mutex<Option<MenuItem<tauri::Wry>>> }
 struct ActiveUpload { percent:u8, cancelled:Arc<AtomicBool> }
 pub struct UploadProgress { app:tauri::AppHandle, id:u64, total:u64, sent:u64, last:u8, cancelled:Arc<AtomicBool> }
 impl UploadProgress {
@@ -22,11 +22,13 @@ fn progress_pixels(percent:u8)->Vec<u8> {
 }
 fn update_progress_icon(app:&tauri::AppHandle) {let state=app.state::<UploadState>();let latest=state.active.lock().ok().and_then(|active|active.iter().next_back().map(|(_,p)|(p.percent,p.cancelled.load(Ordering::Acquire))));let item=state.cancel_item.lock().ok().and_then(|item|item.clone());if let Some(item)=item{let _=item.set_enabled(latest.is_some_and(|(_,cancelled)|!cancelled));}if let Some(tray)=app.tray_by_id("serashot") {if let Some((value,cancelled))=latest {let _=tray.set_icon(Some(tauri::image::Image::new_owned(progress_pixels(value),16,16)));let _=tray.set_tooltip(Some(if cancelled {"Serashot — cancelling upload".to_string()}else{format!("Serashot — uploading {value}%")}));}else {let _=tray.set_icon(app.default_window_icon().cloned());let _=tray.set_tooltip(Some("Serashot"));}}}
 fn cancel_latest(app:&tauri::AppHandle){let state=app.state::<UploadState>();if let Ok(active)=state.active.lock(){if let Some((_,upload))=active.iter().next_back(){upload.cancelled.store(true,Ordering::Release);}}update_progress_icon(app);}
+pub fn set_recording_active(app:&tauri::AppHandle,active:bool) {let state=app.state::<UploadState>();let item=state.recording_item.lock().ok().and_then(|item|item.clone());if let Some(item)=item{let _=item.set_enabled(active);}}
 pub fn setup(app:&mut tauri::App)->tauri::Result<()> {
  let quit=MenuItem::with_id(app,"quit","Quit",true,None::<&str>)?;
- let stop=MenuItem::with_id(app,"stop_recording","Stop recording",true,None::<&str>)?;
+ let stop=MenuItem::with_id(app,"stop_recording","Stop recording",false,None::<&str>)?;
  let cancel=MenuItem::with_id(app,"cancel_upload","Cancel upload",false,None::<&str>)?;
  if let Ok(mut item)=app.state::<UploadState>().cancel_item.lock(){*item=Some(cancel.clone());}
+ if let Ok(mut item)=app.state::<UploadState>().recording_item.lock(){*item=Some(stop.clone());}
  let menu=Menu::with_items(app,&[&stop,&cancel,&quit])?;
  let icon=app.default_window_icon().cloned().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound,"application tray icon unavailable"))?;
  TrayIconBuilder::with_id("serashot").icon(icon).tooltip("Serashot").menu(&menu).show_menu_on_left_click(false)

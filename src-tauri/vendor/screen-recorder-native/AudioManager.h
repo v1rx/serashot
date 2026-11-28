@@ -9,7 +9,7 @@ class AudioManager
 public:
 	AudioManager();
 	~AudioManager();
-	HRESULT Initialize(_In_ std::shared_ptr<AUDIO_OPTIONS> &audioOptions, TimelineManager *pTimelineManager);
+	HRESULT Initialize(_In_ const std::shared_ptr<AUDIO_OPTIONS> &audioOptions, TimelineManager *pTimelineManager);
 	void ClearRecordedBytes();
 	HRESULT StartCapture();
 	HRESULT StopCapture();

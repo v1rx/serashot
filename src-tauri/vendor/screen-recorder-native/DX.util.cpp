@@ -143,7 +143,7 @@ HRESULT GetOutputRectsForRecordingSources(_In_ const std::vector<RECORDING_SOURC
 
 		if (validOutputs.size() > 0) {
 			//Iterate over all previous sources and offset this source rect if it intersects with any of them, to prevent overlap.
-			for each (std::pair<RECORDING_SOURCE *, RECT> var in validOutputs)
+			for (std::pair<RECORDING_SOURCE *, RECT> var : validOutputs)
 			{
 				RECT prevRect = var.second;
 				RECT intersect{};
@@ -161,7 +161,7 @@ HRESULT GetOutputRectsForRecordingSources(_In_ const std::vector<RECORDING_SOURC
 		return offsetSourceRect;
 });
 
-	for each (RECORDING_SOURCE * source in sources)
+	for (RECORDING_SOURCE * source : sources)
 	{
 		switch (source->Type)
 		{

@@ -8,6 +8,7 @@ class CMFSinkWriterCallback : public IMFSinkWriterCallback {
 public:
 	CMFSinkWriterCallback(_In_ HANDLE hFinalizeEvent, _In_opt_ HANDLE hMarkerEvent) :
 		m_nRefCount(1),
+		m_finalizeStatus(E_PENDING),
 		m_hFinalizeEvent(hFinalizeEvent),
 		m_hMarkerEvent(hMarkerEvent) {}
 	virtual ~CMFSinkWriterCallback()
@@ -16,11 +17,13 @@ public:
 	// IMFSinkWriterCallback methods
 	STDMETHODIMP OnFinalize(HRESULT hrStatus) {
 		LOG_DEBUG(L"CMFSinkWriterCallback::OnFinalize");
+		InterlockedExchange(&m_finalizeStatus, hrStatus);
 		if (m_hFinalizeEvent != NULL) {
 			SetEvent(m_hFinalizeEvent);
 		}
-		return hrStatus;
+		return S_OK;
 	}
+	HRESULT FinalizeStatus() { return static_cast<HRESULT>(InterlockedCompareExchange(&m_finalizeStatus, 0, 0)); }
 
 	STDMETHODIMP OnMarker(DWORD dwStreamIndex, LPVOID pvContext) {
 		LOG_DEBUG(L"CMFSinkWriterCallback::OnMarker");
@@ -53,6 +56,7 @@ public:
 
 private:
 	volatile long m_nRefCount;
+	volatile long m_finalizeStatus;
 	HANDLE m_hFinalizeEvent;
 	HANDLE m_hMarkerEvent;
 };

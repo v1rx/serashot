@@ -39,6 +39,7 @@ public:
 	HRESULT BeginRecording(_In_ std::wstring path);
 	HRESULT BeginRecording(_In_ IStream *stream);
 	void EndRecording();
+	void WaitForCompletion();
 	void PauseRecording();
 	void ResumeRecording();
 
@@ -47,7 +48,7 @@ public:
 	static bool SetExcludeFromCapture(HWND hwnd, bool isExcluded);
 
 	inline void ClearRecordingSources() {
-		for each (RECORDING_SOURCE * source in m_RecordingSources)
+		for (RECORDING_SOURCE * source : m_RecordingSources)
 		{
 			delete source;
 		}
@@ -56,7 +57,7 @@ public:
 	inline void SetRecordingSources(std::vector<RECORDING_SOURCE> &sources)
 	{
 		ClearRecordingSources();
-		for each (RECORDING_SOURCE source in sources)
+		for (RECORDING_SOURCE source : sources)
 		{
 			m_RecordingSources.push_back(new RECORDING_SOURCE(source));
 		}
@@ -66,7 +67,7 @@ public:
 	}
 
 	inline HRESULT GetRecordingSourceForId(std::wstring id, _Outptr_ RECORDING_SOURCE **ppRecordingSource) {
-		for each (RECORDING_SOURCE * nativeSource in GetRecordingSources())
+		for (RECORDING_SOURCE * nativeSource : GetRecordingSources())
 		{
 			if (nativeSource->ID == id) {
 				*ppRecordingSource = nativeSource;
@@ -77,7 +78,7 @@ public:
 	}
 
 	inline void ClearOverlays() {
-		for each (RECORDING_OVERLAY * overlay in m_Overlays)
+		for (RECORDING_OVERLAY * overlay : m_Overlays)
 		{
 			delete overlay;
 		}
@@ -85,7 +86,7 @@ public:
 	}
 	inline void SetOverlays(std::vector<RECORDING_OVERLAY> &overlays) {
 		ClearOverlays();
-		for each (RECORDING_OVERLAY overlay in overlays)
+		for (RECORDING_OVERLAY overlay : overlays)
 		{
 			m_Overlays.push_back(new RECORDING_OVERLAY(overlay));
 		}
@@ -95,7 +96,7 @@ public:
 	}
 
 	inline HRESULT GetRecordingOverlayForId(std::wstring id, _Outptr_ RECORDING_OVERLAY **ppOverlay) {
-		for each (RECORDING_OVERLAY * nativeOverlay in GetRecordingOverlays())
+		for (RECORDING_OVERLAY * nativeOverlay : GetRecordingOverlays())
 		{
 			if (nativeOverlay->ID == id) {
 				*ppOverlay = nativeOverlay;
@@ -205,7 +206,7 @@ private:
 	/// <param name="pTexture">The texture to save to a snapshot</param>
 	/// <param name="destRect">The area of the texture to save. If the texture is larger, it will be cropped to these coordinates.</param>
 	/// <returns></returns>
-	void RecordingManager::SaveTextureAsVideoSnapshotAsync(_In_ ID3D11Texture2D *pTexture, _In_ std::wstring snapshotPath, _In_ RECT destRect, _In_opt_ std::function<void(HRESULT)> onCompletion);
+	void SaveTextureAsVideoSnapshotAsync(_In_ ID3D11Texture2D *pTexture, _In_ std::wstring snapshotPath, _In_ RECT destRect, _In_opt_ std::function<void(HRESULT)> onCompletion);
 
 	/// <summary>
 	/// Adds overlays, mouse cursors, and texture transforms.

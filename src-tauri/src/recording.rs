@@ -2,9 +2,21 @@ use std::{path::PathBuf, sync::Mutex, time::{SystemTime,UNIX_EPOCH}, os::windows
 use tauri::{Emitter,Manager,PhysicalPosition,PhysicalSize,State,WebviewUrl,WebviewWindow,WebviewWindowBuilder};
 
 #[derive(Default)]
-pub struct RecordingState { active:Mutex<Option<PathBuf>>, started:Mutex<Option<std::time::Instant>> }
+pub struct RecordingState { active:Mutex<Option<RecordingSession>> }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum StopIntent { Save, Discard }
+struct RecordingSession { path:PathBuf, started:std::time::Instant, stopping:bool, intent:Option<StopIntent> }
+impl RecordingState {
+ fn begin_stop(&self,intent:StopIntent)->Result<(PathBuf,StopIntent),String>{
+  let mut active=self.active.lock().map_err(|_|"Recording state unavailable")?;
+  let session=active.as_mut().ok_or("No recording is in progress.")?;
+  if session.stopping{return Err("Recording is already being finalized.".into())}
+  session.stopping=true;let intent=*session.intent.get_or_insert(intent);Ok((session.path.clone(),intent))
+ }
+ fn end_stop(&self,retry:bool){if let Ok(mut active)=self.active.lock(){if retry {if let Some(session)=active.as_mut(){session.stopping=false;}}else{*active=None;}}}
+}
 
-#[tauri::command] pub fn recording_elapsed(state:State<'_,RecordingState>)->Result<u64,String>{let started=state.started.lock().map_err(|_|"Recording state unavailable")?;started.map(|time|time.elapsed().as_millis().min(u64::MAX as u128) as u64).ok_or("No recording is in progress".into())}
+#[tauri::command] pub fn recording_elapsed(state:State<'_,RecordingState>)->Result<u64,String>{let active=state.active.lock().map_err(|_|"Recording state unavailable")?;let session=active.as_ref().filter(|s|!s.stopping&&s.intent.is_none()).ok_or("No recording is in progress")?;Ok(session.started.elapsed().as_millis().min(u64::MAX as u128) as u64)}
 
 extern "C" {
  fn serashot_record_start(path:*const u16,x:i32,y:i32,width:i32,height:i32,monitor_left:i32,monitor_top:i32,fps:u32,quality:u32,include_audio:i32)->i32;
@@ -29,10 +41,15 @@ pub async fn start_region_recording(window:WebviewWindow,app:tauri::AppHandle,st
  if outline!=0{return Err(format!("Could not create an outline excluded from capture (error {outline})."))}
  let result=unsafe{serashot_record_start(wide.as_ptr(),x,y,width,height,monitor.left,monitor.top,settings.recording_fps,settings.recording_quality,settings.recording_audio as i32)};
  if result!=0{close_outline();return Err(format!("Could not start recording (error {result:#x})."))}
- *state.started.lock().map_err(|_|"Recording state unavailable")?=Some(std::time::Instant::now());
  let controls=WebviewWindowBuilder::new(&app,"recording-controls",WebviewUrl::App("recording-controls.html".into())).title("Serashot recording").theme(Some(tauri::Theme::Dark)).inner_size(304.0,52.0).decorations(false).resizable(false).always_on_top(true).skip_taskbar(true).focused(false).visible(false).build().and_then(|controls|{if let Err(error)=controls.set_position(PhysicalPosition::new(controls_x,controls_y)).and_then(|_|controls.set_size(controls_size)).and_then(|_|controls.show()){let _=controls.close();Err(error)}else{Ok(controls)}});
- if let Err(error)=controls {close_outline();if let Ok(mut started)=state.started.lock(){*started=None;}let mut buffer=vec![0u16;2048];unsafe{serashot_record_stop(buffer.as_mut_ptr(),buffer.len() as i32)};let _=std::fs::remove_file(&path);return Err(format!("Could not open recording controls: {error}"))}
- *active=Some(path);let _=app.emit("recording-status","recording");Ok(())
+ if let Err(error)=controls {
+  close_outline();let mut buffer=vec![0u16;2048];let code=unsafe{serashot_record_stop(buffer.as_mut_ptr(),buffer.len() as i32)};
+  if code == -2 {*active=Some(RecordingSession{path:path.clone(),started:std::time::Instant::now(),stopping:false,intent:Some(StopIntent::Discard)});crate::tray::set_recording_active(&app,true);let _=app.emit("recording-status","retry");return Err(format!("Could not open recording controls: {error}. The recorder is still stopping; retry from the tray. Temporary file: {}",path.display()))}
+  if code==0 {let _=std::fs::remove_file(&path);return Err(format!("Could not open recording controls: {error}"))}
+  let n=buffer.iter().position(|&c|c==0).unwrap_or(buffer.len());let detail=String::from_utf16_lossy(&buffer[..n]);
+  return Err(format!("Could not open recording controls: {error}. Stopping the recorder also failed: {detail} (error {code}). Temporary recording file: {}",path.display()))
+ }
+ *active=Some(RecordingSession{path,started:std::time::Instant::now(),stopping:false,intent:None});crate::tray::set_recording_active(&app,true);let _=app.emit("recording-status","recording");Ok(())
 }
 
 fn save_recording(path:&std::path::Path)->Result<Option<PathBuf>,String> {unsafe {
@@ -44,16 +61,45 @@ fn save_recording(path:&std::path::Path)->Result<Option<PathBuf>,String> {unsafe
 }}
 use std::os::windows::ffi::OsStringExt;
 
-pub async fn stop(app:tauri::AppHandle)->Result<String,String> {
- let path={let state=app.state::<RecordingState>();let mut active=state.active.lock().map_err(|_|"Recording state unavailable")?;active.take().ok_or("No recording is in progress.")?};
+// A timed-out stop keeps the native recorder and its temporary path alive so the
+// user can wait again. Never start another capture while it is still finishing.
+async fn stop_native(app:&tauri::AppHandle,intent:StopIntent)->Result<(PathBuf,StopIntent),String> {
+ let (path,intent)=app.state::<RecordingState>().begin_stop(intent)?;
+ crate::tray::set_recording_active(app,false);
  close_outline();
- if let Ok(mut started)=app.state::<RecordingState>().started.lock(){*started=None;}
  if let Some(window)=app.get_webview_window("recording-controls") {let _=window.hide();}
  let _=app.emit("recording-status","processing");
+ let stopped=tauri::async_runtime::spawn_blocking(|| {
+  let mut error=vec![0u16;2048];let code=unsafe{serashot_record_stop(error.as_mut_ptr(),error.len() as i32)};
+  let n=error.iter().position(|&c|c==0).unwrap_or(error.len());(code,String::from_utf16_lossy(&error[..n]))
+ }).await;
+ match stopped {
+  Ok((0,_))=>Ok((path,intent)),
+  Ok((code,detail))=>{
+   let retry=code == -2;app.state::<RecordingState>().end_stop(retry);
+   crate::tray::set_recording_active(app,retry);
+   let _=app.emit("recording-status",if retry {"retry"} else {"idle"});
+   if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}
+   Err(format!("Recording failed: {detail} (error {code}). Temporary recording file: {}",path.display()))
+  }
+  Err(error)=>{
+   // A panic leaves native recorder ownership uncertain. Keep the session and
+   // block a new start rather than risk calling the native recorder concurrently.
+   app.state::<RecordingState>().end_stop(true);crate::tray::set_recording_active(app,true);let _=app.emit("recording-status","retry");
+   if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}
+   Err(format!("Could not stop recording: {error}. Temporary recording file: {}",path.display()))
+  }
+ }
+}
+
+async fn finish_recording(app:tauri::AppHandle,intent:StopIntent)->Result<String,String> {
+ let (path,intent)=stop_native(&app,intent).await?;
  let saved_path=path.clone();let upload_app=app.clone();
  let result=tauri::async_runtime::spawn_blocking(move || {
-  let mut error=vec![0u16;2048];let code=unsafe{serashot_record_stop(error.as_mut_ptr(),error.len() as i32)};
-  if code!=0 {let n=error.iter().position(|&c|c==0).unwrap_or(error.len());let detail=String::from_utf16_lossy(&error[..n]);return Err(format!("Recording failed: {detail} (error {code}). Recording file: {}",saved_path.display()))}
+  if intent==StopIntent::Discard {
+   std::fs::remove_file(&saved_path).map_err(|e|format!("Could not remove cancelled recording {}: {e}",saved_path.display()))?;
+   return Ok("Recording discarded.".to_string());
+  }
   let settings=crate::sftp::load_settings().map_err(|e|format!("{e} Recording kept at {}",saved_path.display()))?;
   let local_path=if settings.local_save {let input=std::fs::File::open(&saved_path).map_err(|e|format!("{e} Recording kept at {}",saved_path.display()))?;Some(crate::local::save_copy(&settings,"mp4",input).map_err(|e|format!("{e} Recording kept at {}",saved_path.display()))?)} else {None};
   if settings.enabled {
@@ -62,29 +108,58 @@ pub async fn stop(app:tauri::AppHandle)->Result<String,String> {
    if !matches!(&link,Err(error) if error==crate::sftp::UPLOAD_CANCELLED){crate::notifications::notify(upload_app,&settings,link.is_ok(),Some(len),None);}let link=match link{Ok(link)=>link,Err(e)=>{let keep=local_path.as_ref().unwrap_or(&saved_path);if local_path.is_some(){let _=std::fs::remove_file(&saved_path);}return Err(format!("{e} Recording saved at {}",keep.display()))}};
    if let Err(e)=crate::copy_text(link.clone()){let keep=local_path.as_ref().unwrap_or(&saved_path);if local_path.is_some(){let _=std::fs::remove_file(&saved_path);}return Err(format!("Upload succeeded, but the link could not be copied: {link} ({e}). Recording kept at {}",keep.display()))}let _=std::fs::remove_file(&saved_path);Ok(format!("Uploaded and copied: {link}"))
   } else if let Some(destination)=local_path {let _=std::fs::remove_file(&saved_path);Ok(format!("Recording saved: {}",destination.display()))} else {match save_recording(&saved_path) {Ok(Some(destination))=>{let _=std::fs::remove_file(&saved_path);Ok(format!("Recording saved: {}",destination.display()))},Ok(None)=>Err(format!("Save cancelled. Recording kept at {}",saved_path.display())),Err(error)=>Err(format!("{error} Recording kept at {}",saved_path.display()))}}
- }).await.map_err(|e|e.to_string())?;
+ }).await.unwrap_or_else(|e|Err(format!("Could not finish recording: {e}. Temporary recording file: {}",path.display())));
+ app.state::<RecordingState>().end_stop(false);
  let _=app.emit("recording-status","idle");if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}result
 }
+
+pub async fn stop(app:tauri::AppHandle)->Result<String,String> {finish_recording(app,StopIntent::Save).await}
 
 #[tauri::command] pub async fn stop_region_recording(window:WebviewWindow,app:tauri::AppHandle)->Result<String,String>{let result=stop(app.clone()).await;if window.label()=="recording-controls" {if let Err(error)=&result {crate::selection::show_capture_error(error.clone()).await;}}if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}result}
 
 #[tauri::command] pub async fn cancel_region_recording(app:tauri::AppHandle)->Result<(),String>{
- let path={let state=app.state::<RecordingState>();let mut active=state.active.lock().map_err(|_|"Recording state unavailable")?;active.take().ok_or("No recording is in progress.")?};
- close_outline();
- if let Ok(mut started)=app.state::<RecordingState>().started.lock(){*started=None;}
- if let Some(window)=app.get_webview_window("recording-controls") {let _=window.hide();}
- let result=tauri::async_runtime::spawn_blocking(move || {let mut error=vec![0u16;2048];let code=unsafe{serashot_record_stop(error.as_mut_ptr(),error.len() as i32)};if code!=0{return Err(format!("Could not cancel recording (error {code}). Recording kept at {}",path.display()))}std::fs::remove_file(&path).map_err(|e|format!("Could not remove cancelled recording {}: {e}",path.display()))}).await.map_err(|e|e.to_string())?;
- let _=app.emit("recording-status","idle");if let Err(error)=&result {crate::selection::show_capture_error(error.clone()).await;}if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}result
+ let result=finish_recording(app.clone(),StopIntent::Discard).await.map(|_|());
+ if let Err(error)=&result {crate::selection::show_capture_error(error.clone()).await;}
+ if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}
+ result
 }
 
 #[cfg(test)] mod tests {
  use super::*;
+ #[test] fn stopping_serializes_calls_and_keeps_timed_out_recording_for_retry(){
+  let state=RecordingState::default();
+  assert!(state.begin_stop(StopIntent::Save).is_err());
+  let path=PathBuf::from("recording.mp4");
+  *state.active.lock().unwrap()=Some(RecordingSession{path:path.clone(),started:std::time::Instant::now(),stopping:false,intent:None});
+  assert_eq!(state.begin_stop(StopIntent::Discard).unwrap(),(path.clone(),StopIntent::Discard));
+  assert!(state.begin_stop(StopIntent::Save).unwrap_err().contains("already being finalized"));
+  state.end_stop(true);
+  assert_eq!(state.active.lock().unwrap().as_ref().unwrap().intent,Some(StopIntent::Discard));
+  assert_eq!(state.begin_stop(StopIntent::Save).unwrap(),(path,StopIntent::Discard));
+  state.end_stop(false);
+  assert!(state.active.lock().unwrap().is_none());
+ }
  #[test] fn desktop_region_converts_and_validates_monitor_coordinates(){
   let left=crate::DisplayBounds{left:-1920,top:-200,width:1920,height:1080};
   assert_eq!(desktop_region(left,100,50,320,240).unwrap(),(-1820,-150));
   assert_eq!(desktop_region(left,1918,1078,2,2).unwrap(),(-2,878));
   assert!(desktop_region(left,-1,0,10,10).is_err());assert!(desktop_region(left,1919,0,2,2).is_err());assert!(desktop_region(left,0,0,i32::MAX,2).is_err());
   let right=crate::DisplayBounds{left:1920,top:0,width:2560,height:1440};assert_eq!(desktop_region(right,20,30,100,80).unwrap(),(1940,30));
+ }
+ #[test] #[ignore] fn native_recording_without_audio_finishes() {
+  let path=std::env::temp_dir().join(format!("serashot-no-audio-test-{}.mp4",std::process::id()));
+  let monitor=crate::monitor_for_cursor().expect("Could not find monitor under cursor");
+  let wide:Vec<u16>=path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+  assert_eq!(unsafe{serashot_record_start(wide.as_ptr(),20,20,320,240,monitor.left,monitor.top,30,70,0)},0);
+  std::thread::sleep(std::time::Duration::from_secs(3));
+  let mut error=vec![0u16;2048];let stopped=unsafe{serashot_record_stop(error.as_mut_ptr(),error.len() as i32)};
+  assert_eq!(stopped,0,"{}",String::from_utf16_lossy(&error));
+  let output=std::process::Command::new("ffprobe").args(["-v","error","-show_entries","stream=codec_type,width,height","-of","json"]).arg(&path).output().expect("ffprobe is required to verify the recording");
+  let _=std::fs::remove_file(&path);
+  assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+  let json:serde_json::Value=serde_json::from_slice(&output.stdout).unwrap();let streams=json["streams"].as_array().unwrap();
+  assert!(streams.iter().any(|s|s["codec_type"]=="video"&&s["width"]==320&&s["height"]==240));
+  assert!(!streams.iter().any(|s|s["codec_type"]=="audio"));
  }
  #[test] #[ignore] fn native_recording_contains_selected_region_and_audio() {
   let path=std::env::temp_dir().join(format!("serashot-recording-test-{}.mp4",std::process::id()));

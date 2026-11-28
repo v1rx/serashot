@@ -42,8 +42,8 @@ HRESULT STDMETHODCALLTYPE WASAPINotify::QueryInterface(REFIID riid, VOID **ppvIn
 // Callback methods for device-event notifications.
 HRESULT STDMETHODCALLTYPE WASAPINotify::OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR pwstrDeviceId)
 {
-	wchar_t *pszFlow = L"?????";
-	wchar_t *pszRole = L"?????";
+	const wchar_t *pszFlow = L"?????";
+	const wchar_t *pszRole = L"?????";
 
 	switch (role)
 	{

@@ -44,18 +44,29 @@ Settings and upload history are stored locally using Windows data protection. SF
 Requirements:
 
 - Windows with the Microsoft Edge WebView2 runtime.
-- Rust and Cargo with the Windows MSVC toolchain.
-- Visual Studio or Build Tools with MSBuild, the C++ desktop tools, Windows SDK, and the C++ ATL component. The build script uses `vswhere` to locate an installation with ATL and builds the bundled native recorder for x64.
+- Rust and Cargo with the `x86_64-pc-windows-msvc` toolchain.
+- Visual Studio or Build Tools with MSBuild, the MSVC x64 C++ tools, a Windows SDK, and the matching C++ ATL component. The build script uses `vswhere` to find an installation with these components and builds the bundled native recorder for x64.
 
 From the repository root:
 
 ```powershell
 cd src-tauri
-cargo build --release
+cargo build --locked --release
 ```
 
 The executable is created at `src-tauri\target\release\serashot.exe`. The repository contains the frontend assets and the native recorder source; no separate frontend build step is required.
 
+Run the regular tests with `cargo test --locked` from `src-tauri`. If Cargo cannot find the linker, open a fresh x64 Native Tools Command Prompt for the Visual Studio installation with the C++ and ATL components, then run the build or tests there. This also avoids using stale compiler paths left by an older developer prompt.
+
+The ignored native recording tests exercise real desktop recordings with and without audio. They need an interactive Windows desktop, an audio output device, and `ffmpeg` and `ffprobe` on `PATH`; those tools are only required for the tests, not for running Serashot. The tests capture a small area of the display under the cursor and play a system sound. Run them sequentially with:
+
+```powershell
+cargo test --locked native_recording_ -- --ignored --test-threads=1 --nocapture
+```
+
 ## Technology
 
 Serashot uses Tauri and Rust. Region recording uses ScreenRecorderLib, DirectX Desktop Duplication, WASAPI, and Windows Media Foundation; SFTP uses libssh2. ScreenRecorderLib's license is included with its source under `src-tauri/vendor/screen-recorder-native/LICENSE`.
+
+Recording uses software video encoding by default to avoid hardware encoder compatibility issues. This can use more CPU, especially at higher resolutions and frame rates.
+Region recording currently requires Windows 10 version 2004 (build 19041) or newer for the capture-excluded recording outline.

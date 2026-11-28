@@ -12,13 +12,13 @@
 #include <wincodec.h>
 #include "util.h"
 
-typedef void(__stdcall *CallbackNewFrameDataFunction)(int, byte *, int, int, int);
+typedef void(__stdcall *CallbackNewFrameDataFunction)(int, BYTE *, int, int, int);
 
 struct FRAME_BITMAP_DATA {
 	int Stride;
 	int Width;
 	int Height;
-	byte *Data;
+	BYTE *Data;
 	int Length;
 	FRAME_BITMAP_DATA() :
 		Stride(0),
@@ -27,7 +27,7 @@ struct FRAME_BITMAP_DATA {
 		Data(nullptr),
 		Length(0) {
 	}
-	FRAME_BITMAP_DATA(int stride, byte *data, int length, int width, int height) :FRAME_BITMAP_DATA() {
+	FRAME_BITMAP_DATA(int stride, BYTE *data, int length, int width, int height) :FRAME_BITMAP_DATA() {
 		Stride = stride;
 		Data = data;
 		Length = length;
@@ -349,8 +349,8 @@ public:
 		m_NewFrameDataCallbacks.erase(std::remove(m_NewFrameDataCallbacks.begin(), m_NewFrameDataCallbacks.end(), callback), m_NewFrameDataCallbacks.end());
 	}
 
-	void NotifyNewFrameDataCallbacks(int stride, byte *data, int len, int width, int height) {
-		for each (CallbackNewFrameDataFunction callback in std::vector(m_NewFrameDataCallbacks))
+	void NotifyNewFrameDataCallbacks(int stride, BYTE *data, int len, int width, int height) {
+		for (CallbackNewFrameDataFunction callback : std::vector(m_NewFrameDataCallbacks))
 		{
 			callback(stride, data, len, width, height);
 		}
@@ -567,7 +567,7 @@ protected:
 		SetEvent(h);
 	}
 	inline void ClearAudioSources() {
-		for each (AUDIO_SOURCE * source in m_AudioSources)
+		for (AUDIO_SOURCE * source : m_AudioSources)
 		{
 			delete source;
 		}
@@ -596,7 +596,7 @@ public:
 			itemsChanged = true;
 		}
 		else {
-			for each (AUDIO_SOURCE * source in m_AudioSources)
+			for (AUDIO_SOURCE * source : m_AudioSources)
 			{
 				for (size_t i = 0; i < sources.size(); i++)
 					if (*m_AudioSources[i] != sources[i])
@@ -607,7 +607,7 @@ public:
 			}
 		}
 		ClearAudioSources();
-		for each (AUDIO_SOURCE source in sources)
+		for (AUDIO_SOURCE source : sources)
 		{
 			m_AudioSources.push_back(new AUDIO_SOURCE(source));
 		}

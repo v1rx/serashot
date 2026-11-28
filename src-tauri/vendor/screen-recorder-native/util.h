@@ -126,6 +126,10 @@ inline RECT MakeRectEven(_In_ RECT &rect, _In_ int modifier = -1)
 		rect.bottom += 1 * modifier;
 	return rect;
 }
+inline RECT MakeRectEven(_In_ RECT &&rect, _In_ int modifier = -1)
+{
+	return MakeRectEven(rect, modifier);
+}
 /// <summary>
 /// Forces the dimensions of n to be even by adding 1*modifier pixel if odd.
 /// </summary>
