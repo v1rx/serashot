@@ -9,8 +9,9 @@ A Windows capture app for screenshots, region recordings, and quick sharing over
 - **Screenshots:** capture a region or the display under your mouse. Click near a window edge to select the window, or drag to choose an area.
 - **Region recording:** record an area to MP4 with optional system audio. An on-screen outline marks the recording area.
 - **Image editor:** annotate captures with pen, lines, arrows, rectangles, text, number stamps, mosaic censoring, and a magnifier. Add rounded corners, shadows, perspective tilt, or pixel sorting.
-- **SFTP uploads:** upload captures to your server and copy the resulting public link. A separate SFTP client is not required.
-- **Clipboard uploads:** use a hotkey to upload text, image data, or one file. Files retain their original name; text and images use the filename pattern.
+- **SFTP uploads:** upload captures to your server and copy the resulting public link. SSH key and agent authentication uses the Windows OpenSSH client; password authentication uses the bundled SFTP library.
+- **Clipboard uploads:** use the main-window button or a hotkey to upload text, image data, or one file. Files retain their original name; text and images use the filename pattern.
+- **File uploads:** drop files onto the main window to upload them using their original names.
 - **Upload history:** preview supported files, copy links, or remove items locally or from the server. Choose between a list and a thumbnail grid.
 - **Tray and hotkeys:** keep Serashot running in the tray and configure shortcuts for region capture, full-screen capture, recording, and clipboard upload. Upload progress appears on the tray icon.
 
@@ -39,7 +40,7 @@ Under **Settings → Filenames**, each character in the pattern generates one ra
 
 For example, `L9L9` can produce `a7B2.png`. The extension is added automatically. SFTP buffer sizes are configurable under **Settings → Upload**.
 
-Settings and upload history are stored locally using Windows data protection. SFTP host keys are remembered on first connection and checked on later connections. Keep exported configuration files and private keys out of version control.
+Settings and upload history are stored locally using Windows data protection. Password connections use Serashot’s saved host-key checks. Key and agent connections use Windows OpenSSH with strict host-key checking: the server must already be trusted in your OpenSSH `known_hosts` file. Load passphrase-protected keys into Windows `ssh-agent` before uploading. Keep exported configuration files and private keys out of version control.
 
 ## Build from source
 
@@ -73,7 +74,7 @@ cargo test --locked native_recording_ -- --ignored --test-threads=1 --nocapture
 
 ## Technology
 
-Serashot is built with Tauri and Rust. Region recording uses ScreenRecorderLib, DirectX Desktop Duplication, WASAPI, and Windows Media Foundation; SFTP uses libssh2. The ScreenRecorderLib license is included in [`src-tauri/vendor/screen-recorder-native/LICENSE`](src-tauri/vendor/screen-recorder-native/LICENSE).
+Serashot is built with Tauri and Rust. Region recording uses ScreenRecorderLib, DirectX Desktop Duplication, WASAPI, and Windows Media Foundation; SFTP uses libssh2 for password connections and Windows OpenSSH for key or agent connections. The ScreenRecorderLib license is included in [`src-tauri/vendor/screen-recorder-native/LICENSE`](src-tauri/vendor/screen-recorder-native/LICENSE).
 
 Recording uses software video encoding by default to avoid hardware encoder compatibility issues. This can use more CPU, especially at higher resolutions and frame rates.
 Region recording currently requires Windows 10 version 2004 (build 19041) or newer for the capture-excluded recording outline.
