@@ -24,8 +24,6 @@ A Windows capture app for screenshots, region recordings, and quick sharing over
 
 Closing the main window leaves Serashot running in the tray. Double-click the tray icon to reopen it, or right-click it and choose **Quit** to exit. Click the upload count in the main window to hide history behind placeholders; click it again to restore the view.
 
-Hotkeys support many single-key letters from installed keyboard layouts, including Å, Æ, and Ø, with Ctrl, Alt, or Shift. Available keys depend on the keyboard layout and Windows shortcut support. Keys that require a dead-key or input-method composition cannot be used as a single hotkey. If you change keyboard layouts, reselect and save the hotkey for the new layout.
-
 ## Uploads and filenames
 
 Set the public URL to the web-accessible base URL corresponding to your remote directory. After an upload, Serashot appends the filename to that URL and copies the resulting link to the clipboard.
