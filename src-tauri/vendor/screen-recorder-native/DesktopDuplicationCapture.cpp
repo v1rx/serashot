@@ -89,16 +89,18 @@ HRESULT DesktopDuplicationCapture::AcquireNextFrame(_In_ DWORD timeoutMillis, _O
 	HRESULT hr = GetNextFrame(timeoutMillis, &m_CurrentData);
 
 	if (SUCCEEDED(hr) && ppFrame) {
-		D3D11_TEXTURE2D_DESC desc;
-		m_CurrentData.Frame->GetDesc(&desc);
-		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		desc.MiscFlags = 0;
 		ID3D11Texture2D *pFrame = nullptr;
-		hr = m_Device->CreateTexture2D(&desc, nullptr, &pFrame);
-		if (SUCCEEDED(hr)) {
-			m_DeviceContext->CopyResource(pFrame, m_CurrentData.Frame);
-			QueryPerformanceCounter(&m_LastGrabTimeStamp);
+		if (m_OutputIsOnSeparateGraphicsAdapter) {
+			hr = m_TextureManager->CopyTextureWithCPU(m_Device, m_CurrentData.Frame, &pFrame);
+		} else {
+			D3D11_TEXTURE2D_DESC desc;
+			m_CurrentData.Frame->GetDesc(&desc);
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			desc.MiscFlags = 0;
+			hr = m_Device->CreateTexture2D(&desc, nullptr, &pFrame);
+			if (SUCCEEDED(hr)) m_DeviceContext->CopyResource(pFrame, m_CurrentData.Frame);
 		}
+		if (SUCCEEDED(hr)) QueryPerformanceCounter(&m_LastGrabTimeStamp);
 		*ppFrame = pFrame;
 	}
 
@@ -135,7 +137,12 @@ HRESULT DesktopDuplicationCapture::WriteNextFrameToSharedSurface(_In_ DWORD time
 				&& !EqualRect(&recordingSource->SourceRect.value(), &destinationRect)
 					|| (RectWidth(destinationRect) != frameDesc.Width
 						|| RectHeight(destinationRect) != frameDesc.Height)) {
-				CComPtr<ID3D11Texture2D> pProcessedTexture = m_CurrentData.Frame;
+				CComPtr<ID3D11Texture2D> pProcessedTexture;
+				if (m_OutputIsOnSeparateGraphicsAdapter) {
+					RETURN_ON_BAD_HR(hr = m_TextureManager->CopyTextureWithCPU(m_Device, m_CurrentData.Frame, &pProcessedTexture));
+				} else {
+					pProcessedTexture = m_CurrentData.Frame;
+				}
 				D3D11_TEXTURE2D_DESC frameDesc;
 				pProcessedTexture->GetDesc(&frameDesc);
 
@@ -371,18 +378,18 @@ HRESULT DesktopDuplicationCapture::InitializeDesktopDuplication(std::wstring dev
 	CComPtr<ID3D11Device> duplicationDevice = m_Device;
 
 	CComPtr<IDXGIAdapter> pSharedAdapter;
-	GetAdapterForDevice(m_Device, &pSharedAdapter);
+	RETURN_ON_BAD_HR(hr = GetAdapterForDevice(m_Device, &pSharedAdapter));
 	DXGI_ADAPTER_DESC sharedDesc;
-	pSharedAdapter->GetDesc(&sharedDesc);
+	RETURN_ON_BAD_HR(hr = pSharedAdapter->GetDesc(&sharedDesc));
 
 	CComPtr<IDXGIAdapter> outputAdapter = nullptr;
-	hr = GetAdapterForDeviceName(deviceName, &outputAdapter);
+	RETURN_ON_BAD_HR(hr = GetAdapterForDeviceName(deviceName, &outputAdapter));
 	DXGI_ADAPTER_DESC outputDeviceDesc;
-	outputAdapter->GetDesc(&outputDeviceDesc);
+	RETURN_ON_BAD_HR(hr = outputAdapter->GetDesc(&outputDeviceDesc));
 
-	if (outputDeviceDesc.AdapterLuid.LowPart != sharedDesc.AdapterLuid.LowPart) {
+	if (outputDeviceDesc.AdapterLuid.LowPart != sharedDesc.AdapterLuid.LowPart || outputDeviceDesc.AdapterLuid.HighPart != sharedDesc.AdapterLuid.HighPart) {
 		DX_RESOURCES outputAdapterResources{};
-		hr = InitializeDx(outputAdapter, &outputAdapterResources);
+		RETURN_ON_BAD_HR(hr = InitializeDx(outputAdapter, &outputAdapterResources));
 		duplicationDevice = outputAdapterResources.Device;
 		m_OutputIsOnSeparateGraphicsAdapter = true;
 		CleanDx(&outputAdapterResources);
@@ -744,7 +751,7 @@ HRESULT DesktopDuplicationCapture::CopyDirty(_In_ ID3D11Texture2D *pSrcSurface, 
 
 	if (m_OutputIsOnSeparateGraphicsAdapter) {
 		CComPtr<ID3D11Texture2D> pTextureCopy;
-		m_TextureManager->CopyTextureWithCPU(m_Device, pSrcSurface, &pTextureCopy);
+		RETURN_ON_BAD_HR(hr = m_TextureManager->CopyTextureWithCPU(m_Device, pSrcSurface, &pTextureCopy));
 		RETURN_ON_BAD_HR(hr = m_Device->CreateShaderResourceView(pTextureCopy, &ShaderDesc, &ShaderResource));
 	}
 	else {

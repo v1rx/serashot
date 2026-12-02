@@ -2,7 +2,9 @@ use std::{path::PathBuf, sync::Mutex, time::{SystemTime,UNIX_EPOCH}, os::windows
 use tauri::{Emitter,Manager,PhysicalPosition,PhysicalSize,State,WebviewUrl,WebviewWindow,WebviewWindowBuilder};
 
 #[derive(Default)]
-pub struct RecordingState { active:Mutex<Option<RecordingSession>> }
+pub struct RecordingState { active:Mutex<Option<RecordingSession>>, pending:Mutex<Option<PendingRecording>> }
+#[derive(Clone,Copy)]
+struct PendingRecording { monitor:crate::DisplayBounds, x:i32, y:i32, width:i32, height:i32 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum StopIntent { Save, Discard }
 struct RecordingSession { path:PathBuf, started:std::time::Instant, stopping:bool, intent:Option<StopIntent> }
@@ -29,27 +31,42 @@ pub fn close_outline(){unsafe{serashot_outline_stop();}}
 fn desktop_region(monitor:crate::DisplayBounds,x:i32,y:i32,width:i32,height:i32)->Result<(i32,i32),String>{if x<0||y<0||width<2||height<2||x.checked_add(width).is_none_or(|end|end>monitor.width)||y.checked_add(height).is_none_or(|end|end>monitor.height){return Err("Select an area at least 2 pixels wide and high within the display.".into())}Ok((monitor.left.checked_add(x).ok_or("Invalid display coordinates")?,monitor.top.checked_add(y).ok_or("Invalid display coordinates")?))}
 
 #[tauri::command]
-pub async fn start_region_recording(window:WebviewWindow,app:tauri::AppHandle,state:State<'_,RecordingState>,selection:State<'_,crate::selection::SelectionState>,x:i32,y:i32,width:i32,height:i32,toolbar_x:i32,toolbar_y:i32)->Result<(),String> {
- if window.label()!="selection"{return Err("Invalid selection window".into())}let monitor=selection.monitor()?;let (screen_x,screen_y)=desktop_region(monitor,x,y,width,height)?;if toolbar_x<0||toolbar_y<0||toolbar_x>=monitor.width||toolbar_y>=monitor.height{return Err("Invalid recording controls position".into())}let controls_x=monitor.left.checked_add(toolbar_x).ok_or("Invalid recording controls position")?;let controls_y=monitor.top.checked_add(toolbar_y).ok_or("Invalid recording controls position")?;let scale=window.scale_factor().map_err(|e|format!("Could not determine display scale: {e}"))?;let controls_size=PhysicalSize::new((304.0*scale).round() as u32,(52.0*scale).round() as u32);
- let mut active=state.active.lock().map_err(|_|"Recording state unavailable")?;
- if active.is_some(){return Err("A recording is already in progress.".into())}
+pub async fn prepare_recording_controls(window:WebviewWindow,app:tauri::AppHandle,state:State<'_,RecordingState>,selection:State<'_,crate::selection::SelectionState>,x:i32,y:i32,width:i32,height:i32,toolbar_x:i32,toolbar_y:i32)->Result<(),String> {
+ if window.label()!="selection"{return Err("Invalid selection window".into())}
+ let monitor=selection.monitor()?;let (screen_x,screen_y)=desktop_region(monitor,x,y,width,height)?;
+ if toolbar_x<0||toolbar_y<0||toolbar_x>=monitor.width||toolbar_y>=monitor.height{return Err("Invalid recording controls position".into())}
+ let controls_x=monitor.left.checked_add(toolbar_x).ok_or("Invalid recording controls position")?;let controls_y=monitor.top.checked_add(toolbar_y).ok_or("Invalid recording controls position")?;
+ let scale=window.scale_factor().map_err(|e|format!("Could not determine display scale: {e}"))?;let controls_size=PhysicalSize::new((304.0*scale).round() as u32,(52.0*scale).round() as u32);
+ if state.active.lock().map_err(|_|"Recording state unavailable")?.is_some(){return Err("A recording is already in progress.".into())}
+ {let mut pending=state.pending.lock().map_err(|_|"Recording state unavailable")?;if pending.is_some(){return Err("A recording selection is already open.".into())}*pending=Some(PendingRecording{monitor,x,y,width,height});}
+ let result=(||->Result<(),String>{
+  window.hide().map_err(|e|format!("Could not hide selection: {e}"))?;
+  let outline=unsafe{serashot_outline_start(screen_x,screen_y,width,height)};
+  if outline!=0{return Err(format!("Could not create an outline excluded from capture (error {outline})."))}
+  let controls=WebviewWindowBuilder::new(&app,"recording-controls",WebviewUrl::App("recording-controls.html".into())).title("Serashot recording").theme(Some(tauri::Theme::Dark)).inner_size(304.0,52.0).decorations(false).resizable(false).always_on_top(true).skip_taskbar(true).focused(false).visible(false).build().map_err(|e|format!("Could not open recording controls: {e}"))?;
+  if let Err(error)=controls.set_position(PhysicalPosition::new(controls_x,controls_y)).and_then(|_|controls.set_size(controls_size)).and_then(|_|controls.show()){let _=controls.close();return Err(format!("Could not open recording controls: {error}"))}Ok(())
+ })();
+ if result.is_err(){close_outline();if let Ok(mut pending)=state.pending.lock(){*pending=None;}}result
+}
+
+#[tauri::command]
+pub async fn start_region_recording(window:WebviewWindow,app:tauri::AppHandle,state:State<'_,RecordingState>)->Result<(),String> {
+ if window.label()!="recording-controls"{return Err("Invalid recording controls window".into())}
+ let mut active=state.active.lock().map_err(|_|"Recording state unavailable")?;if active.is_some(){return Err("A recording is already in progress.".into())}
+ let mut pending=state.pending.lock().map_err(|_|"Recording state unavailable")?;let region=pending.as_ref().copied().ok_or("No recording region selected.")?;
  let settings=crate::sftp::load_settings()?;if ![15,30,60].contains(&settings.recording_fps)||!(1..=100).contains(&settings.recording_quality){return Err("Invalid recording settings.".into())}
- let stamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
- let path=std::env::temp_dir().join(format!("serashot-{}-{stamp}.mp4",std::process::id()));
+ let stamp=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();let path=std::env::temp_dir().join(format!("serashot-{}-{stamp}.mp4",std::process::id()));
  let wide:Vec<u16>=path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
- let outline=unsafe{serashot_outline_start(screen_x,screen_y,width,height)};
- if outline!=0{return Err(format!("Could not create an outline excluded from capture (error {outline})."))}
- let result=unsafe{serashot_record_start(wide.as_ptr(),x,y,width,height,monitor.left,monitor.top,settings.recording_fps,settings.recording_quality,settings.recording_audio as i32)};
- if result!=0{close_outline();return Err(format!("Could not start recording (error {result:#x})."))}
- let controls=WebviewWindowBuilder::new(&app,"recording-controls",WebviewUrl::App("recording-controls.html".into())).title("Serashot recording").theme(Some(tauri::Theme::Dark)).inner_size(304.0,52.0).decorations(false).resizable(false).always_on_top(true).skip_taskbar(true).focused(false).visible(false).build().and_then(|controls|{if let Err(error)=controls.set_position(PhysicalPosition::new(controls_x,controls_y)).and_then(|_|controls.set_size(controls_size)).and_then(|_|controls.show()){let _=controls.close();Err(error)}else{Ok(controls)}});
- if let Err(error)=controls {
-  close_outline();let mut buffer=vec![0u16;2048];let code=unsafe{serashot_record_stop(buffer.as_mut_ptr(),buffer.len() as i32)};
-  if code == -2 {*active=Some(RecordingSession{path:path.clone(),started:std::time::Instant::now(),stopping:false,intent:Some(StopIntent::Discard)});crate::tray::set_recording_active(&app,true);let _=app.emit("recording-status","retry");return Err(format!("Could not open recording controls: {error}. The recorder is still stopping; retry from the tray. Temporary file: {}",path.display()))}
-  if code==0 {let _=std::fs::remove_file(&path);return Err(format!("Could not open recording controls: {error}"))}
-  let n=buffer.iter().position(|&c|c==0).unwrap_or(buffer.len());let detail=String::from_utf16_lossy(&buffer[..n]);
-  return Err(format!("Could not open recording controls: {error}. Stopping the recorder also failed: {detail} (error {code}). Temporary recording file: {}",path.display()))
- }
- *active=Some(RecordingSession{path,started:std::time::Instant::now(),stopping:false,intent:None});crate::tray::set_recording_active(&app,true);let _=app.emit("recording-status","recording");Ok(())
+ let result=unsafe{serashot_record_start(wide.as_ptr(),region.x,region.y,region.width,region.height,region.monitor.left,region.monitor.top,settings.recording_fps,settings.recording_quality,settings.recording_audio as i32)};
+ if result!=0{return Err(format!("Could not start recording (error {result:#x})."))}
+ *pending=None;*active=Some(RecordingSession{path,started:std::time::Instant::now(),stopping:false,intent:None});crate::tray::set_recording_active(&app,true);let _=app.emit("recording-status","recording");Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_recording_selection(window:WebviewWindow,state:State<'_,RecordingState>)->Result<(),String>{
+ if window.label()!="recording-controls"{return Err("Invalid recording controls window".into())}
+ let mut pending=state.pending.lock().map_err(|_|"Recording state unavailable")?;
+ if pending.take().is_none(){return Err("No recording selection is pending.".into())}drop(pending);close_outline();window.close().map_err(|e|e.to_string())
 }
 
 fn save_recording(path:&std::path::Path)->Result<Option<PathBuf>,String> {unsafe {

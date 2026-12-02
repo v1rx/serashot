@@ -86,16 +86,18 @@ HRESULT InitializeDx(_In_opt_ IDXGIAdapter *pDxgiAdapter, _Out_ DX_RESOURCES *Da
 
 HRESULT GetAdapterForDevice(_In_ ID3D11Device *pDevice, _Outptr_ IDXGIAdapter **ppAdapter)
 {
+	if (!pDevice || !ppAdapter) return E_INVALIDARG;
+	*ppAdapter = nullptr;
 	CComPtr<IDXGIDevice1> dxgiDevice = nullptr;
 	HRESULT hr = pDevice->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgiDevice));
+	if (FAILED(hr)) return hr;
 	CComPtr<IDXGIAdapter> pDxgiAdapter;
 	hr = dxgiDevice->GetParent(
 	__uuidof(IDXGIAdapter),
 	reinterpret_cast<void **>(&pDxgiAdapter));
-	if (ppAdapter) {
-		*ppAdapter = pDxgiAdapter;
-		(*ppAdapter)->AddRef();
-	}
+	if (FAILED(hr)) return hr;
+	if (!pDxgiAdapter) return E_FAIL;
+	*ppAdapter = pDxgiAdapter.Detach();
 	return hr;
 }
 
@@ -316,19 +318,20 @@ HRESULT GetMainOutput(_Outptr_result_maybenull_ IDXGIOutput **ppOutput) {
 }
 
 HRESULT GetAdapterForDeviceName(_In_ std::wstring deviceName, _Outptr_opt_result_maybenull_ IDXGIAdapter **ppAdapter) {
+	if (!ppAdapter) return E_INVALIDARG;
+	*ppAdapter = nullptr;
 	CComPtr<IDXGIOutput> pSelectedOutput = nullptr;
 	CComPtr<IDXGIAdapter> pDxgiAdapter = nullptr;
 	HRESULT hr = GetOutputForDeviceName(deviceName, &pSelectedOutput);
-	if (SUCCEEDED(hr)) {
+	if (SUCCEEDED(hr) && pSelectedOutput) {
 		// Get DXGI adapter
 		hr = pSelectedOutput->GetParent(
 			__uuidof(IDXGIAdapter),
 			reinterpret_cast<void **>(&pDxgiAdapter));
 	}
-	if (ppAdapter) {
-		*ppAdapter = pDxgiAdapter;
-		(*ppAdapter)->AddRef();
-	}
+	if (FAILED(hr)) return hr;
+	if (!pDxgiAdapter) return E_FAIL;
+	*ppAdapter = pDxgiAdapter.Detach();
 	return hr;
 }
 
@@ -341,28 +344,31 @@ HRESULT GetOutputForDeviceName(_In_ std::wstring deviceName, _Outptr_opt_result_
 		std::vector<IDXGIAdapter *> adapters = EnumDisplayAdapters();
 		for (IDXGIAdapter *adapter : adapters)
 		{
-			IDXGIOutput *pOutput;
+			CComPtr<IDXGIOutput> pOutput;
 			int i = 0;
-			while (adapter->EnumOutputs(i, &pOutput) != DXGI_ERROR_NOT_FOUND)
+			HRESULT enumResult;
+			while (SUCCEEDED(enumResult = adapter->EnumOutputs(i, &pOutput)))
 			{
 				DXGI_OUTPUT_DESC desc;
-				RETURN_ON_BAD_HR(pOutput->GetDesc(&desc));
+				HRESULT descResult = pOutput->GetDesc(&desc);
+				if (FAILED(descResult)) { hr = descResult; break; }
 
 				if (desc.DeviceName == deviceName) {
 					// Return the pointer to the caller.
 					hr = S_OK;
 					if (ppOutput) {
-						*ppOutput = pOutput;
-						(*ppOutput)->AddRef();
+						*ppOutput = pOutput.Detach();
 					}
 					break;
 				}
-				SafeRelease(&pOutput);
+				pOutput.Release();
 				i++;
 			}
 			if (ppOutput && *ppOutput) {
 				break;
 			}
+			if (FAILED(hr) && hr != DXGI_ERROR_NOT_FOUND) break;
+			if (FAILED(enumResult) && enumResult != DXGI_ERROR_NOT_FOUND) { hr = enumResult; break; }
 		}
 		for (IDXGIAdapter *adapter : adapters)
 		{
