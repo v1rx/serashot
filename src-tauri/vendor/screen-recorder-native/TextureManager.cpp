@@ -569,20 +569,21 @@ HRESULT TextureManager::CopyTextureWithCPU(_In_ ID3D11Device *pDevice, _In_ ID3D
 	D3D11_MAPPED_SUBRESOURCE mapped{};
 	//Map the staging texture to get access to the texture data.
 	RETURN_ON_BAD_HR(hr = pDuplicationDeviceContext->Map(pStagingTexture, 0, D3D11_MAP_READ, 0, &mapped));
-	BYTE *data = (BYTE *)mapped.pData;
-	LONG stride = mapped.RowPitch;
-	pDuplicationDeviceContext->Unmap(pStagingTexture, 0);
 	// Set up init data and create new texture from the mapped data.
 	D3D11_SUBRESOURCE_DATA initData = { 0 };
-	initData.pSysMem = data;
-	initData.SysMemPitch = abs(stride);
+	initData.pSysMem = mapped.pData;
+	initData.SysMemPitch = mapped.RowPitch;
 	initData.SysMemSlicePitch = 0;
 	D3D11_TEXTURE2D_DESC mappedTextureDesc;
 	pSourceTexture->GetDesc(&mappedTextureDesc);
 	mappedTextureDesc.MiscFlags = 0;
 	mappedTextureDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	mappedTextureDesc.CPUAccessFlags = 0;
+	mappedTextureDesc.Usage = D3D11_USAGE_DEFAULT;
 	CComPtr<ID3D11Texture2D> pTextureCopy;
-	RETURN_ON_BAD_HR(hr = pDevice->CreateTexture2D(&mappedTextureDesc, &initData, &pTextureCopy));
+	hr = pDevice->CreateTexture2D(&mappedTextureDesc, &initData, &pTextureCopy);
+	pDuplicationDeviceContext->Unmap(pStagingTexture, 0);
+	RETURN_ON_BAD_HR(hr);
 	*ppTextureCopy = pTextureCopy;
 	(*ppTextureCopy)->AddRef();
 	return hr;
