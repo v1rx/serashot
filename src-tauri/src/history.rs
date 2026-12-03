@@ -47,6 +47,8 @@ fn open_browser(url:&str)->Result<(),String>{let wide:Vec<u16>=url.encode_utf16(
 pub fn open_history_url(url:String,uploaded_at:u64)->Result<(),String>{let entry=find_entry(&url,uploaded_at)?;let parsed=url::Url::parse(&entry.url).map_err(|_|"Invalid upload URL")?;if !matches!(parsed.scheme(),"http"|"https"){return Err("Unsupported upload URL".into())}open_browser(&entry.url)}
 #[tauri::command]
 pub fn open_website()->Result<(),String>{open_browser("https://v1r.eu/")}
+#[tauri::command]
+pub fn open_five_sh()->Result<(),String>{open_browser("https://five.sh/")}
 
 const MAX_TEXT_PREVIEW:usize=1024*1024;
 async fn download_text(url:&str)->Result<String,String>{
@@ -83,7 +85,7 @@ fn id3_picture(frame:&[u8],v2:bool)->Option<(u8,String)>{
 fn flac_picture(block:&[u8])->Option<(u8,String)>{
  let kind=be32(block)? as u8;let mut p=4;let mime=be32(block.get(p..)?)?;p=p.checked_add(4+mime)?;let description=be32(block.get(p..)?)?;p=p.checked_add(4+description+16)?;let len=be32(block.get(p..)?)?;p+=4;Some((kind,image_data(block.get(p..p.checked_add(len)?)?)?))
 }
-fn embedded_cover(bytes:&[u8])->Option<String>{
+pub(crate) fn embedded_cover(bytes:&[u8])->Option<String>{
  let mut fallback=None;
  if bytes.starts_with(b"fLaC") {
   let mut p=4;while p+4<=bytes.len(){let header=bytes[p];let len=((bytes[p+1] as usize)<<16)|((bytes[p+2] as usize)<<8)|bytes[p+3] as usize;p+=4;let block=bytes.get(p..p.checked_add(len)?)?;if header&127==6{if let Some((kind,img))=flac_picture(block){if kind==3{return Some(img)}if fallback.is_none(){fallback=Some(img)}}}p+=len;if header&128!=0{break}}

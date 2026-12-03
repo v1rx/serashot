@@ -6,7 +6,7 @@ pub struct RecordingState { active:Mutex<Option<RecordingSession>>, pending:Mute
 #[derive(Clone,Copy)]
 struct PendingRecording { monitor:crate::DisplayBounds, x:i32, y:i32, width:i32, height:i32 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum StopIntent { Save, Discard }
+pub(crate) enum StopIntent { Save, Discard }
 struct RecordingSession { path:PathBuf, started:std::time::Instant, stopping:bool, intent:Option<StopIntent> }
 impl RecordingState {
  fn begin_stop(&self,intent:StopIntent)->Result<(PathBuf,StopIntent),String>{
@@ -109,8 +109,7 @@ async fn stop_native(app:&tauri::AppHandle,intent:StopIntent)->Result<(PathBuf,S
  }
 }
 
-async fn finish_recording(app:tauri::AppHandle,intent:StopIntent)->Result<String,String> {
- let (path,intent)=stop_native(&app,intent).await?;
+pub(crate) async fn process_recorded_file(app:tauri::AppHandle,path:PathBuf,intent:StopIntent)->Result<String,String> {
  let saved_path=path.clone();let upload_app=app.clone();
  let result=tauri::async_runtime::spawn_blocking(move || {
   if intent==StopIntent::Discard {
@@ -121,11 +120,28 @@ async fn finish_recording(app:tauri::AppHandle,intent:StopIntent)->Result<String
   let local_path=if settings.local_save {let input=std::fs::File::open(&saved_path).map_err(|e|format!("{e} Recording kept at {}",saved_path.display()))?;Some(crate::local::save_copy(&settings,"mp4",input).map_err(|e|format!("{e} Recording kept at {}",saved_path.display()))?)} else {None};
   if settings.enabled {
    let file=std::fs::File::open(&saved_path).map_err(|e|e.to_string())?;let len=file.metadata().map_err(|e|e.to_string())?.len();
-   let link=crate::sftp::upload_data_with_progress(settings.clone(),file,crate::sftp::UploadName::Random("mp4"),false,Some((upload_app.clone(),len)));
+   let link=crate::sftp::upload_data_with_progress(settings.clone(),file,crate::sftp::UploadName::Random("mp4".into()),false,Some((upload_app.clone(),len)));
    if !matches!(&link,Err(error) if error==crate::sftp::UPLOAD_CANCELLED){crate::notifications::notify(upload_app,&settings,link.is_ok(),Some(len),None);}let link=match link{Ok(link)=>link,Err(e)=>{let keep=local_path.as_ref().unwrap_or(&saved_path);if local_path.is_some(){let _=std::fs::remove_file(&saved_path);}return Err(format!("{e} Recording saved at {}",keep.display()))}};
    if let Err(e)=crate::copy_text(link.clone()){let keep=local_path.as_ref().unwrap_or(&saved_path);if local_path.is_some(){let _=std::fs::remove_file(&saved_path);}return Err(format!("Upload succeeded, but the link could not be copied: {link} ({e}). Recording kept at {}",keep.display()))}let _=std::fs::remove_file(&saved_path);Ok(format!("Uploaded and copied: {link}"))
   } else if let Some(destination)=local_path {let _=std::fs::remove_file(&saved_path);Ok(format!("Recording saved: {}",destination.display()))} else {match save_recording(&saved_path) {Ok(Some(destination))=>{let _=std::fs::remove_file(&saved_path);Ok(format!("Recording saved: {}",destination.display()))},Ok(None)=>Err(format!("Save cancelled. Recording kept at {}",saved_path.display())),Err(error)=>Err(format!("{error} Recording kept at {}",saved_path.display()))}}
  }).await.unwrap_or_else(|e|Err(format!("Could not finish recording: {e}. Temporary recording file: {}",path.display())));
+ result
+}
+
+async fn finish_recording(app:tauri::AppHandle,intent:StopIntent)->Result<String,String> {
+ let (path,intent)=stop_native(&app,intent).await?;
+ if intent==StopIntent::Save {
+  match crate::sftp::load_settings() {
+   Ok(settings) if settings.video_editor_enabled => {
+    let opened=crate::video_editor::open_video_editor(&app,path.clone());
+    app.state::<RecordingState>().end_stop(false);let _=app.emit("recording-status","idle");if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}
+    return opened.map(|_|"Recording opened in video editor.".to_string()).map_err(|error|format!("{error} Recording kept at {}",path.display()));
+   }
+   Err(error)=>{app.state::<RecordingState>().end_stop(false);let _=app.emit("recording-status","idle");return Err(format!("{error} Recording kept at {}",path.display()));}
+   _=>{}
+  }
+ }
+ let result=process_recorded_file(app.clone(),path,intent).await;
  app.state::<RecordingState>().end_stop(false);
  let _=app.emit("recording-status","idle");if let Some(controls)=app.get_webview_window("recording-controls"){let _=controls.close();}result
 }
@@ -142,6 +158,20 @@ pub async fn stop(app:tauri::AppHandle)->Result<String,String> {finish_recording
 }
 
 #[cfg(test)] mod tests {
+ #[test] #[ignore = "requires ffmpeg and Windows media API access"] fn native_trim_test() {
+  use std::os::windows::ffi::OsStrExt;
+  extern "C" { fn serashot_video_frame_rate(input:*const u16,numerator:*mut u32,denominator:*mut u32)->i32; fn serashot_trim_video(input:*const u16,output:*const u16,start:i64,end:i64,error:*mut u16,error_capacity:i32)->i32; }
+  let input=std::env::temp_dir().join(format!("serashot-trim-test-{}.mp4",std::process::id()));
+  let output=std::env::temp_dir().join(format!("serashot-trim-output-{}.mp4",std::process::id()));
+  let generated=std::process::Command::new("ffmpeg").args(["-v","error","-f","lavfi","-i","testsrc2=size=320x240:rate=30","-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","4","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-y"]).arg(&input).status().expect("ffmpeg is required");assert!(generated.success());std::fs::write(&output,[]).unwrap();
+  let wide=|p:&std::path::Path|p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+  let (mut numerator,mut denominator)=(0u32,0u32);let rate_result=unsafe{serashot_video_frame_rate(wide(&input).as_ptr(),&mut numerator,&mut denominator)};assert_eq!(rate_result,0);assert_eq!((numerator,denominator),(30,1));
+  let mut error=vec![0u16;2048];let result=unsafe{serashot_trim_video(wide(&input).as_ptr(),wide(&output).as_ptr(),10_000_000,10_000_000,error.as_mut_ptr(),error.len() as i32)};
+  let probe=std::process::Command::new("ffprobe").args(["-v","error","-show_entries","format=duration:stream=codec_type,width,height","-of","json"]).arg(&output).output().expect("ffprobe is required");let _=std::fs::remove_file(input);let _=std::fs::remove_file(output);
+  assert_eq!(result,0,"{}",String::from_utf16_lossy(&error[..error.iter().position(|&c|c==0).unwrap_or(error.len())]));assert!(probe.status.success());
+  let metadata:serde_json::Value=serde_json::from_slice(&probe.stdout).unwrap();let duration=metadata["format"]["duration"].as_str().unwrap().parse::<f64>().unwrap();assert!((1.9..2.2).contains(&duration));let streams=metadata["streams"].as_array().unwrap();assert!(streams.iter().any(|s|s["codec_type"]=="audio"));assert!(streams.iter().any(|s|s["codec_type"]=="video"&&s["width"]==320&&s["height"]==240));
+ }
+
  use super::*;
  #[test] fn stopping_serializes_calls_and_keeps_timed_out_recording_for_retry(){
   let state=RecordingState::default();
