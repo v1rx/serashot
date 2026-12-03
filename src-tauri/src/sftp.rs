@@ -1,4 +1,4 @@
-use std::{io::{Read,Write,Cursor}, net::{TcpStream, ToSocketAddrs}, path::Path, ptr, time::Duration};
+use std::{io::{Read,Write,Seek,SeekFrom,Cursor}, net::{TcpStream, ToSocketAddrs}, path::Path, ptr, time::Duration};
 use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ssh2::{Session, OpenFlags, OpenType, HashType};
@@ -9,12 +9,12 @@ pub struct FilenameSettings { pub pattern:String }
 impl Default for FilenameSettings { fn default()->Self { Self {pattern:"L9L9".into()} } }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all="camelCase")]
-pub struct SftpSettings { pub name:String, pub host:String, pub port:u16, pub username:String, pub password:String, pub directory:String, pub url:String, pub key:String, pub passphrase:String, pub enabled:bool, pub filename:FilenameSettings, #[serde(default="default_true")] pub editor_enabled:bool, pub region_hotkey:String, pub full_hotkey:String, pub video_hotkey:String, pub clipboard_hotkey:String, pub notification_sound:bool, pub notification_popup:bool, pub notification_thumbnail:bool, pub history_thumbnails:bool, pub history_grid:bool, pub local_save:bool, pub local_directory:String, #[serde(default="default_recording_fps")] pub recording_fps:u32, #[serde(default="default_recording_quality")] pub recording_quality:u32, #[serde(default="default_true")] pub recording_audio:bool, pub upload:UploadSettings }
+pub struct SftpSettings { pub name:String, pub host:String, pub port:u16, pub username:String, pub password:String, pub directory:String, pub url:String, pub key:String, pub passphrase:String, pub enabled:bool, pub filename:FilenameSettings, #[serde(default="default_true")] pub editor_enabled:bool, pub video_editor_enabled:bool, pub region_hotkey:String, pub full_hotkey:String, pub video_hotkey:String, pub clipboard_hotkey:String, pub notification_sound:bool, pub notification_popup:bool, pub notification_thumbnail:bool, pub history_thumbnails:bool, pub history_grid:bool, pub local_save:bool, pub local_directory:String, #[serde(default="default_recording_fps")] pub recording_fps:u32, #[serde(default="default_recording_quality")] pub recording_quality:u32, #[serde(default="default_true")] pub recording_audio:bool, pub upload:UploadSettings }
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(default,rename_all="camelCase")]
-pub struct UploadSettings {pub small_buffer_bytes:u32,pub large_buffer_bytes:u32,pub cutoff_mib:u32}
-impl Default for UploadSettings {fn default()->Self{Self{small_buffer_bytes:32*1024,large_buffer_bytes:256*1024,cutoff_mib:2}}}
-impl UploadSettings {fn validate(&self)->Result<(),String>{if !(1..=16*1024*1024).contains(&self.small_buffer_bytes)||!(1..=16*1024*1024).contains(&self.large_buffer_bytes){return Err("Upload buffers must be between 1 and 16,777,216 bytes.".into())}if !(1..=65_536).contains(&self.cutoff_mib){return Err("The upload size cutoff must be between 1 and 65,536 MiB.".into())}Ok(())}}
+pub struct UploadSettings {pub small_buffer_bytes:u32,pub large_buffer_bytes:u32,pub cutoff_mib:u32,pub max_retries:u32}
+impl Default for UploadSettings {fn default()->Self{Self{small_buffer_bytes:32*1024,large_buffer_bytes:256*1024,cutoff_mib:2,max_retries:0}}}
+impl UploadSettings {fn validate(&self)->Result<(),String>{if !(1..=16*1024*1024).contains(&self.small_buffer_bytes)||!(1..=16*1024*1024).contains(&self.large_buffer_bytes){return Err("Upload buffers must be between 1 and 16,777,216 bytes.".into())}if self.max_retries>20{return Err("Automatic retries must be between 0 and 20.".into())}if !(1..=65_536).contains(&self.cutoff_mib){return Err("The upload size cutoff must be between 1 and 65,536 MiB.".into())}Ok(())}}
 fn default_true()->bool { true }
 fn default_recording_fps()->u32 { 30 }
 fn default_recording_quality()->u32 { 70 }
@@ -68,35 +68,97 @@ impl RemoteSftp{
  fn remove(&mut self,path:&str)->Result<(),String>{match self{Self::Password(sftp)=>sftp.unlink(Path::new(path)).map_err(|e|e.to_string()),Self::OpenSsh(sftp)=>sftp.remove(path).map_err(|e|e.to_string())}}
 }
 pub(crate) fn delete_remote_file(settings:&SftpSettings,name:&str)->Result<(),String>{if name.is_empty()||name=="."||name==".."||name.contains(['/','\\'])||settings.directory.trim().is_empty(){return Err("Invalid remote file path".into())}let path=format!("{}/{}",settings.directory.trim_end_matches('/'),name);RemoteSftp::connect(settings)?.remove(&path).map_err(|e|format!("Could not delete remote file: {e}"))}
-pub(crate) enum UploadName { Random(&'static str), Original(String) }
+#[derive(Clone,serde::Serialize,serde::Deserialize)]
+pub(crate) enum UploadName { Random(String), Original(String) }
 pub(crate) const UPLOAD_CANCELLED:&str="Upload cancelled.";
 fn cancelled(flag:&Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)->bool{flag.as_ref().is_some_and(|f|f.load(std::sync::atomic::Ordering::Acquire))}
 struct ProgressWriter<W> {inner:W, progress:Option<crate::tray::UploadProgress>,cancelled:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>}
 impl<W:Write> Write for ProgressWriter<W> {fn write(&mut self,buf:&[u8])->std::io::Result<usize> {if cancelled(&self.cancelled){return Err(std::io::Error::other(UPLOAD_CANCELLED))}let written=self.inner.write(buf)?;if let Some(progress)=&mut self.progress {progress.advance(written);}Ok(written)}fn flush(&mut self)->std::io::Result<()> {if cancelled(&self.cancelled){return Err(std::io::Error::other(UPLOAD_CANCELLED))}self.inner.flush()}}
 fn upload_buffer_size(size:Option<u64>,settings:&UploadSettings)->usize{if size.is_some_and(|n|n<u64::from(settings.cutoff_mib)*1024*1024){settings.small_buffer_bytes as usize}else{settings.large_buffer_bytes as usize}}
 fn copy_upload(input:&mut impl Read,output:&mut impl Write,buffer_size:usize)->std::io::Result<u64>{let mut buffer=vec![0u8;buffer_size];let mut total=0u64;loop{let read=match input.read(&mut buffer){Ok(0)=>break,Ok(n)=>n,Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,Err(e)=>return Err(e)};output.write_all(&buffer[..read])?;total+=read as u64;}output.flush()?;Ok(total)}
-#[cfg(test)] pub(crate) fn upload_data(settings:SftpSettings, input:impl Read, naming:UploadName, test:bool)->Result<String,String> {upload_data_with_progress(settings,input,naming,test,None)}
-pub(crate) fn upload_data_with_progress(settings:SftpSettings, mut input:impl Read, naming:UploadName, test:bool, progress:Option<(tauri::AppHandle,u64)>)->Result<String,String> {
+#[cfg(test)] pub(crate) fn upload_data(settings:SftpSettings, input:impl Read+Seek, naming:UploadName, test:bool)->Result<String,String> {upload_data_with_progress(settings,input,naming,test,None)}
+pub(crate) fn upload_data_with_progress(settings:SftpSettings, input:impl Read+Seek, naming:UploadName, test:bool, progress:Option<(tauri::AppHandle,u64)>)->Result<String,String> {
+ if let Some((app,total))=progress {if !test {return crate::upload_queue::start(app,settings,input,naming,total)}}
+ run_upload(settings,input,naming,test,None,None)
+}
+struct AttemptError {message:String,retryable:bool}
+impl AttemptError {fn retry(message:impl Into<String>)->Self{Self{message:message.into(),retryable:true}} fn terminal(message:impl Into<String>)->Self{Self{message:message.into(),retryable:false}}}
+pub(crate) fn run_upload(settings:SftpSettings,mut input:impl Read+Seek,naming:UploadName,test:bool,progress_app:Option<(tauri::AppHandle,u64)>,queue_id:Option<String>)->Result<String,String> {
  if settings.host.trim().is_empty()||settings.username.trim().is_empty()||settings.port==0||settings.directory.trim().is_empty(){return Err("Enter the SFTP host, port, username, and remote directory.".into())}
  settings.upload.validate()?;
- if !test { let u=url::Url::parse(&settings.url).map_err(|_|"Enter a valid public URL, including https://.")?; if u.scheme()!="https"&&u.scheme()!="http" {return Err("Public URL must start with http:// or https://.".into())} }
- let fixed_name=match &naming {UploadName::Original(name)=>{if name.is_empty() || name=="." || name==".." || name.contains(['/', '\\']) {return Err("The copied file has an invalid filename.".into())}Some(name.clone())},_=>None};
- let upload_size=progress.as_ref().map(|(_,total)|*total).or(if test{Some(0)}else{None});let history_app=progress.as_ref().map(|(app,_)|app.clone());let mut progress=progress.map(|(app,total)|crate::tray::UploadProgress::new(app,total));let flag=progress.as_ref().map(|p|p.cancellation_flag());
- if cancelled(&flag){return Err(UPLOAD_CANCELLED.into())}let mut sftp=match RemoteSftp::connect(&settings){Ok(s)=>s,Err(_) if cancelled(&flag)=>return Err(UPLOAD_CANCELLED.into()),Err(e)=>return Err(e)};if cancelled(&flag){return Err(UPLOAD_CANCELLED.into())}
- let mut result=None;for _ in 0..10 {if cancelled(&flag){return Err(UPLOAD_CANCELLED.into())}let name=match &fixed_name {Some(name)=>name.clone(),None=>match naming {UploadName::Random(ext)=>make_name(&settings.filename,ext)?,_=>unreachable!()}};let path=format!("{}/{}",settings.directory.trim_end_matches('/'),name);
-  match sftp.open(&path) {
-   Ok(file)=>{let mut writer=ProgressWriter{inner:file,progress:progress.take(),cancelled:flag.clone()};let copied=copy_upload(&mut input,&mut writer,upload_buffer_size(upload_size,&settings.upload));let closed=writer.inner.close();let was_cancelled=writer.progress.as_ref().map_or_else(||cancelled(&flag),|p|p.finish());drop(writer);
-    let written=match (copied,closed,was_cancelled) {(Ok(bytes),Ok(()),false)=>bytes,(copy,close,was_cancelled)=>{let cleanup=sftp.remove(&path);if let Err(e)=cleanup{return Err(format!("Upload {} but the partial server file {path} could not be removed: {e}",if was_cancelled{"was cancelled"}else{"failed"}))}if was_cancelled{return Err(UPLOAD_CANCELLED.into())}return Err(format!("Upload failed: {}",copy.err().or_else(||close.err()).unwrap_or_else(||std::io::Error::other("Unknown error"))))}};
-    if test {sftp.remove(&path).map_err(|e|format!("Upload succeeded, but test file cleanup failed: {e}"))?;return Ok("Upload succeeded; the temporary test file was removed.".into())}result=Some((name,written));break
-   },Err(e) if e.exists&&fixed_name.is_none()=>continue,Err(_) if cancelled(&flag)=>return Err(UPLOAD_CANCELLED.into()),Err(e)=>return Err(format!("Could not create remote file (it may already exist): {}",e.message))
-  }
- }
- let (name,written)=result.ok_or("Could not choose an unused filename")?; let mut base=url::Url::parse(&settings.url).map_err(|_|"Invalid public URL")?; if !base.path().ends_with('/') {let p=format!("{}/",base.path());base.set_path(&p)} base.set_query(None);base.set_fragment(None); base.path_segments_mut().map_err(|_|"Invalid public URL")?.pop_if_empty().push(&name);let link=base.to_string();if let Some(app)=history_app {if let Err(error)=crate::history::record(&app,name,link.clone(),written,&settings){use tauri::Emitter;let _=app.emit("upload-history-error",format!("Upload succeeded, but history could not be saved: {error}"));}}Ok(link)
+ if !test { let u=url::Url::parse(&settings.url).map_err(|_|"Enter a valid public URL, including https://.")?;if u.scheme()!="https"&&u.scheme()!="http"{return Err("Public URL must start with http:// or https://.".into())} }
+ let fixed_name=match &naming {UploadName::Original(name)=>{if name.is_empty()||name=="."||name==".."||name.contains(['/', '\\']){return Err("The copied file has an invalid filename.".into())}Some(name.clone())},_=>None};
+ let upload_size=progress_app.as_ref().map(|(_,total)|*total).or(if test{Some(0)}else{None});let history_app=progress_app.as_ref().map(|(app,_)|app.clone());let mut progress=progress_app.map(|(app,total)|crate::tray::UploadProgress::new(app,total,queue_id.clone()));let flag=progress.as_ref().map(|p|p.cancellation_flag());
+ let max_retries=if test{0}else{settings.upload.max_retries};
+ let mut attempt=0;
+ let (name,written)=loop {
+  if cancelled(&flag){return Err(UPLOAD_CANCELLED.into())}
+  if let Some(p)=progress.as_mut(){p.begin_attempt(attempt,max_retries);}
+  input.seek(SeekFrom::Start(0)).map_err(|e|format!("Could not restart upload data: {e}"))?;
+  let outcome=(||->Result<(String,u64),AttemptError>{
+   let mut sftp=RemoteSftp::connect(&settings).map_err(AttemptError::retry)?;if cancelled(&flag){return Err(AttemptError::terminal(UPLOAD_CANCELLED))}
+   for _ in 0..10 {
+    if cancelled(&flag){return Err(AttemptError::terminal(UPLOAD_CANCELLED))}
+    let name=match &fixed_name {Some(name)=>name.clone(),None=>match &naming{UploadName::Random(ext)=>make_name(&settings.filename,ext).map_err(AttemptError::terminal)?,_=>unreachable!()}};
+    let path=format!("{}/{}",settings.directory.trim_end_matches('/'),name);
+    match sftp.open(&path) {
+     Ok(file)=>{
+      let mut writer=ProgressWriter{inner:file,progress:progress.take(),cancelled:flag.clone()};let copied=copy_upload(&mut input,&mut writer,upload_buffer_size(upload_size,&settings.upload));let closed=writer.inner.close();progress=writer.progress.take();drop(writer);let was_cancelled=cancelled(&flag);
+      let written=match(copied,closed,was_cancelled){(Ok(n),Ok(()),false)=>n,(copy,close,cancelled_now)=>{
+       if let Err(e)=sftp.remove(&path){return Err(AttemptError::terminal(format!("Upload {} but the partial server file {path} could not be removed: {e}",if cancelled_now{"was cancelled"}else{"failed"})))}
+       if cancelled_now{return Err(AttemptError::terminal(UPLOAD_CANCELLED))}
+       return Err(AttemptError::retry(format!("Upload failed: {}",copy.err().or_else(||close.err()).unwrap_or_else(||std::io::Error::other("Unknown error")))))
+      }};
+      if test{sftp.remove(&path).map_err(|e|AttemptError::terminal(format!("Upload succeeded, but test file cleanup failed: {e}")))?;return Ok((name,written))}
+      return Ok((name,written))
+     }
+     Err(e) if e.exists&&fixed_name.is_none()=>continue,
+     Err(e) if e.exists=>return Err(AttemptError::terminal(format!("Could not create remote file (it may already exist): {}",e.message))),
+     Err(e)=>return Err(AttemptError::retry(format!("Could not create remote file: {}",e.message))),
+    }
+   }
+   Err(AttemptError::terminal("Could not choose an unused filename"))
+  })();
+  match outcome {Ok(value)=>break value,Err(error)=>{
+   if !error.retryable{return Err(error.message)}if cancelled(&flag){return Err(UPLOAD_CANCELLED.into())}if attempt>=max_retries{return Err(error.message)}
+   attempt+=1;if let Some(p)=progress.as_mut(){p.retrying(attempt,max_retries,&error.message);}
+   for _ in 0..10 {if cancelled(&flag){return Err(UPLOAD_CANCELLED.into())}std::thread::sleep(Duration::from_millis(100));}
+  }}
+ };
+ if let Some(p)=progress.as_ref(){let _=p.finish();}
+ if test{return Ok("Upload succeeded; the temporary test file was removed.".into())}
+ let mut base=url::Url::parse(&settings.url).map_err(|_|"Invalid public URL")?;if !base.path().ends_with('/') {let p=format!("{}/",base.path());base.set_path(&p)}base.set_query(None);base.set_fragment(None);base.path_segments_mut().map_err(|_|"Invalid public URL")?.pop_if_empty().push(&name);let link=base.to_string();if let Some(app)=history_app{if let Err(error)=crate::history::record(&app,name,link.clone(),written,&settings){use tauri::Emitter;let _=app.emit("upload-history-error",format!("Upload succeeded, but history could not be saved: {error}"));}}Ok(link)
 }
-#[cfg(test)] fn upload(settings:SftpSettings,bytes:Vec<u8>,test:bool)->Result<String,String> {upload_data(settings,Cursor::new(bytes),UploadName::Random("png"),test)}
-#[tauri::command] pub async fn upload_image(app:tauri::AppHandle,settings:SftpSettings,data:String,test:bool)->Result<String,String> { let feedback=settings.clone(); let upload_app=app.clone();let result=tauri::async_runtime::spawn_blocking(move || { let bytes=if test { STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL9sAAAAASUVORK5CYII=").unwrap() } else { STANDARD.decode(&data).map_err(|e|e.to_string())? };let length=bytes.len() as u64;let thumbnail=if settings.notification_popup&&settings.notification_thumbnail&&!test {Some(data)}else{None};let upload=upload_data_with_progress(settings,Cursor::new(bytes),UploadName::Random("png"),test,if test {None}else{Some((upload_app,length))});Ok::<_,String>((upload,length,thumbnail)) }).await.unwrap_or_else(|e|Err(e.to_string()));let (result,size,thumbnail)=match result{Ok((upload,size,thumbnail))=>(upload,Some(size),thumbnail),Err(error)=>(Err(error),None,None)};if !matches!(&result,Err(error) if error==UPLOAD_CANCELLED){crate::notifications::notify(app,&feedback,result.is_ok(),size,if result.is_ok(){thumbnail}else{None});}result }
+
+#[cfg(test)] fn upload(settings:SftpSettings,bytes:Vec<u8>,test:bool)->Result<String,String> {upload_data(settings,Cursor::new(bytes),UploadName::Random("png".into()),test)}
+#[tauri::command] pub async fn upload_image(app:tauri::AppHandle,settings:SftpSettings,data:String,test:bool)->Result<String,String> { let feedback=settings.clone(); let upload_app=app.clone();let result=tauri::async_runtime::spawn_blocking(move || { let bytes=if test { STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL9sAAAAASUVORK5CYII=").unwrap() } else { STANDARD.decode(&data).map_err(|e|e.to_string())? };let length=bytes.len() as u64;let thumbnail=if settings.notification_popup&&settings.notification_thumbnail&&!test {Some(data)}else{None};let upload=upload_data_with_progress(settings,Cursor::new(bytes),UploadName::Random("png".into()),test,if test {None}else{Some((upload_app,length))});Ok::<_,String>((upload,length,thumbnail)) }).await.unwrap_or_else(|e|Err(e.to_string()));let (result,size,thumbnail)=match result{Ok((upload,size,thumbnail))=>(upload,Some(size),thumbnail),Err(error)=>(Err(error),None,None)};if !matches!(&result,Err(error) if error==UPLOAD_CANCELLED){crate::notifications::notify(app,&feedback,result.is_ok(),size,if result.is_ok(){thumbnail}else{None});}result }
+// Persist the screenshot before releasing the capture window; the transfer then
+// continues independently so other captures can be started immediately.
+#[tauri::command] pub async fn enqueue_capture_upload(app:tauri::AppHandle,settings:SftpSettings,data:String)->Result<(),String>{
+ let feedback=settings.clone();let prep_app=app.clone();let prep_settings=settings.clone();
+ let prepared=tauri::async_runtime::spawn_blocking(move||{
+  let bytes=STANDARD.decode(&data).map_err(|e|format!("Could not decode screenshot: {e}"))?;let size=bytes.len() as u64;
+  let thumbnail=if prep_settings.notification_popup&&prep_settings.notification_thumbnail{Some(data)}else{None};
+  let job=crate::upload_queue::prepare(&prep_app,&prep_settings,Cursor::new(bytes),UploadName::Random("png".into()),size)?;Ok::<_,String>((job,size,thumbnail))
+ }).await.unwrap_or_else(|e|Err(format!("Could not queue screenshot: {e}")));
+ let (job,size,thumbnail)=match prepared {Ok(value)=>value,Err(error)=>{if error!=UPLOAD_CANCELLED{crate::notifications::notify(app,&feedback,false,None,None);}return Err(error)}};
+ tauri::async_runtime::spawn(async move {
+  let worker_app=app.clone();let outcome=tauri::async_runtime::spawn_blocking(move||crate::upload_queue::run_prepared(worker_app,settings,job)).await.unwrap_or_else(|e|Err(format!("Could not upload screenshot: {e}")));
+  if !matches!(&outcome,Err(error) if error==UPLOAD_CANCELLED){crate::notifications::notify(app.clone(),&feedback,outcome.is_ok(),Some(size),if outcome.is_ok(){thumbnail}else{None});}
+  match outcome {Ok(link)=>{if let Err(error)=crate::copy_text(link.clone()){crate::selection::show_capture_error(format!("Upload succeeded, but the link could not be copied: {link} ({error})")).await;}},Err(error) if error!=UPLOAD_CANCELLED&&!feedback.notification_popup=>{crate::selection::show_capture_error(error).await;},_=>{}}
+ });
+ Ok(())
+}
 #[cfg(test)] mod tests {
  use super::*;
+ #[test] fn automatic_retries_reconnect_the_configured_number_of_times(){
+  use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+  let listener=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();listener.set_nonblocking(true).unwrap();let port=listener.local_addr().unwrap().port();let count=Arc::new(AtomicUsize::new(0));let counter=count.clone();
+  let server=std::thread::spawn(move||{let deadline=std::time::Instant::now()+Duration::from_secs(8);while std::time::Instant::now()<deadline&&counter.load(Ordering::Acquire)<3{match listener.accept(){Ok((socket,_))=>{counter.fetch_add(1,Ordering::AcqRel);drop(socket)},Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("{e}")}}});
+  let settings=SftpSettings{host:"127.0.0.1".into(),port,username:"test".into(),password:"test".into(),directory:"/test".into(),url:"https://example.invalid/".into(),upload:UploadSettings{max_retries:2,..Default::default()},..Default::default()};
+  let result=run_upload(settings,Cursor::new(b"fixture".to_vec()),UploadName::Random("txt".into()),false,None,None);server.join().unwrap();assert!(result.is_err());assert_eq!(count.load(Ordering::Acquire),3);
+ }
+
  #[test] fn cancellation_stops_streaming_and_flush(){
   use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
   struct CancelAfterWrite{flag:Arc<AtomicBool>,written:usize}
@@ -108,7 +170,7 @@ pub(crate) fn upload_data_with_progress(settings:SftpSettings, mut input:impl Re
   struct Probe{data:Vec<u8>,largest:usize}impl Write for Probe{fn write(&mut self,buf:&[u8])->std::io::Result<usize>{self.largest=self.largest.max(buf.len());let count=buf.len().min(16*1024);self.data.extend_from_slice(&buf[..count]);Ok(count)}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
   for(size,expected) in [(100_000,32*1024),(3_000_000,256*1024)]{let data:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();let mut probe=Probe{data:Vec::new(),largest:0};let copied=copy_upload(&mut data.as_slice(),&mut probe,upload_buffer_size(Some(data.len() as u64),&UploadSettings::default())).unwrap();assert_eq!(copied,data.len() as u64);assert_eq!(probe.largest,expected);assert_eq!(probe.data,data);}
  }
- #[test] fn upload_buffer_defaults_customization_and_validation(){let defaults: SftpSettings=serde_json::from_str("{}").unwrap();let d=defaults.upload;assert_eq!(upload_buffer_size(Some(2*1024*1024-1),&d),32*1024);assert_eq!(upload_buffer_size(Some(2*1024*1024),&d),256*1024);assert_eq!(upload_buffer_size(None,&d),256*1024);let custom=UploadSettings{small_buffer_bytes:30_000,large_buffer_bytes:240_000,cutoff_mib:4};assert!(custom.validate().is_ok());assert_eq!(upload_buffer_size(Some(3*1024*1024),&custom),30_000);assert_eq!(upload_buffer_size(Some(4*1024*1024),&custom),240_000);let decoded:UploadSettings=serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();assert_eq!(decoded.large_buffer_bytes,240_000);assert!(UploadSettings{small_buffer_bytes:0,..custom.clone()}.validate().is_err());assert!(UploadSettings{cutoff_mib:0,..custom}.validate().is_err());}
+ #[test] fn upload_buffer_defaults_customization_and_validation(){let defaults: SftpSettings=serde_json::from_str("{}").unwrap();let d=defaults.upload;assert_eq!(d.max_retries,0);assert_eq!(upload_buffer_size(Some(2*1024*1024-1),&d),32*1024);assert_eq!(upload_buffer_size(Some(2*1024*1024),&d),256*1024);assert_eq!(upload_buffer_size(None,&d),256*1024);let custom=UploadSettings{small_buffer_bytes:30_000,large_buffer_bytes:240_000,cutoff_mib:4,max_retries:0};assert!(custom.validate().is_ok());assert_eq!(upload_buffer_size(Some(3*1024*1024),&custom),30_000);assert_eq!(upload_buffer_size(Some(4*1024*1024),&custom),240_000);let decoded:UploadSettings=serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();assert_eq!(decoded.large_buffer_bytes,240_000);assert!(UploadSettings{max_retries:21,..custom.clone()}.validate().is_err());assert!(UploadSettings{small_buffer_bytes:0,..custom.clone()}.validate().is_err());assert!(UploadSettings{cutoff_mib:0,..custom}.validate().is_err());}
  #[test] fn atomic_encrypted_history_round_trip_and_replace() {
   let path=std::env::temp_dir().join(format!("serashot-history-test-{}.bin",std::process::id()));
   let first=vec![crate::history::UploadEntry{name:"a1.png".into(),url:"https://example.test/a1.png".into(),size:123,uploaded_at:123456,destination:None}];
@@ -123,7 +185,7 @@ pub(crate) fn upload_data_with_progress(settings:SftpSettings, mut input:impl Re
   for _ in 0..100 { let name=make_name(&FilenameSettings{pattern:"Aa9*".into()},"png").unwrap();let b=name.as_bytes();assert!(b[0].is_ascii_uppercase() && b[1].is_ascii_lowercase() && b[2].is_ascii_digit() && b[3].is_ascii_alphanumeric()); }
   assert!(make_name(&FilenameSettings{pattern:"".into()},"png").is_err());assert!(make_name(&FilenameSettings{pattern:"?".into()},"png").is_err());assert!(make_name(&FilenameSettings{pattern:"L".repeat(33)},"png").is_err());
  }
- #[test] fn old_settings_get_default_filename_pattern() {let settings:SftpSettings=serde_json::from_str("{}").unwrap();assert_eq!(settings.filename.pattern,"L9L9");assert!(settings.editor_enabled);assert!(settings.region_hotkey.is_empty());assert!(settings.full_hotkey.is_empty());assert!(settings.video_hotkey.is_empty());assert!(!settings.notification_thumbnail);assert!(!settings.history_thumbnails);assert!(!settings.history_grid);}
+ #[test] fn old_settings_get_default_filename_pattern() {let settings:SftpSettings=serde_json::from_str("{}").unwrap();assert_eq!(settings.filename.pattern,"L9L9");assert!(settings.editor_enabled);assert!(!settings.video_editor_enabled);assert!(settings.region_hotkey.is_empty());assert!(settings.full_hotkey.is_empty());assert!(settings.video_hotkey.is_empty());assert!(!settings.notification_thumbnail);assert!(!settings.history_thumbnails);assert!(!settings.history_grid);}
  #[test] fn square_history_setting_round_trips(){let settings:SftpSettings=serde_json::from_str(r#"{"historyGrid":true,"historyThumbnails":false}"#).unwrap();assert!(settings.history_grid);assert!(!settings.history_thumbnails);let value=serde_json::to_value(settings).unwrap();assert_eq!(value["historyGrid"],true);assert_eq!(value["historyThumbnails"],false);}
  #[test] #[ignore] fn test_imported_sftp_upload() {
   let source=std::fs::read_to_string("../sx.json").expect("could not read the supplied config");

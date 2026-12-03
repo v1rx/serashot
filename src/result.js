@@ -6,3 +6,12 @@ async function completeCapture(canvas,config) {
  if(config.enabled){const data=canvas.toDataURL('image/png').split(',')[1];let link;try{link=await invoke('upload_image',{settings:config,data,test:false});}catch(error){throw new UploadFailure(String(error));}await invoke('copy_text',{text:link});return `Uploaded and copied: ${link}`;}
  await copyCanvas(canvas);return 'Image copied to clipboard.';
 }
+
+// Capture windows may close as soon as the screenshot has a durable queue copy.
+async function queueCapture(canvas,config){
+ if(!config.enabled)return completeCapture(canvas,config);
+ const {invoke}=window.__TAURI__.core;const data=canvas.toDataURL('image/png').split(',')[1];
+ if(config.localSave)await invoke('save_local_capture',{data});
+ try{await invoke('enqueue_capture_upload',{settings:config,data});}catch(error){throw new UploadFailure(String(error));}
+ return 'Screenshot queued for upload.';
+}

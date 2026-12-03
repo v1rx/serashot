@@ -1,13 +1,13 @@
 [package]
 name = "serashot"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2021"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 
