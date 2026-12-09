@@ -53,7 +53,7 @@ pub async fn choose_private_key()->Result<Option<String>,String>{tauri::async_ru
  let mut file=vec![0u16;32768];let filter:Vec<u16>="All files\0*.*\0\0".encode_utf16().collect();let title:Vec<u16>="Choose an SSH private key\0".encode_utf16().collect();let mut ofn:crate::OpenFileName=std::mem::zeroed();ofn.size=std::mem::size_of::<crate::OpenFileName>() as u32;ofn.filter=filter.as_ptr();ofn.filter_index=1;ofn.file=file.as_mut_ptr();ofn.max_file=file.len() as u32;ofn.title=title.as_ptr();ofn.flags=0x00001000|0x00000800|0x00000008|0x00080000;
  if crate::GetOpenFileNameW(&mut ofn)==0 {let error=crate::CommDlgExtendedError();return if error==0 {Ok(None)}else{Err(format!("Key picker failed: {error}"))}}let end=file.iter().position(|&c|c==0).unwrap_or(file.len());Ok(Some(String::from_utf16_lossy(&file[..end])))
 }).join().map_err(|_|"Key picker failed")?).await.map_err(|e|e.to_string())?}
-fn connect(settings:&SftpSettings)->Result<Session,String> { let addr=(settings.host.as_str(),settings.port).to_socket_addrs().map_err(|e|format!("Could not resolve host: {e}"))?.next().ok_or("Host has no address")?; let tcp=TcpStream::connect_timeout(&addr,Duration::from_secs(12)).map_err(|e|format!("Could not connect: {e}"))?; tcp.set_read_timeout(Some(Duration::from_secs(20))).ok(); tcp.set_write_timeout(Some(Duration::from_secs(20))).ok(); let mut session=Session::new().map_err(|e|e.to_string())?; session.set_tcp_stream(tcp); session.set_timeout(20000); session.handshake().map_err(|e|format!("SSH handshake failed: {e}"))?;
+pub(crate) fn connect(settings:&SftpSettings)->Result<Session,String> { let addr=(settings.host.as_str(),settings.port).to_socket_addrs().map_err(|e|format!("Could not resolve host: {e}"))?.next().ok_or("Host has no address")?; let tcp=TcpStream::connect_timeout(&addr,Duration::from_secs(12)).map_err(|e|format!("Could not connect: {e}"))?; tcp.set_read_timeout(Some(Duration::from_secs(20))).ok(); tcp.set_write_timeout(Some(Duration::from_secs(20))).ok(); let mut session=Session::new().map_err(|e|e.to_string())?; session.set_tcp_stream(tcp); session.set_timeout(20000); session.handshake().map_err(|e|format!("SSH handshake failed: {e}"))?;
  let fingerprint=STANDARD.encode(session.host_key_hash(HashType::Sha256).ok_or("Server did not provide a host key")?); let id=format!("{}:{}",settings.host.to_lowercase(),settings.port); let mut known:std::collections::BTreeMap<String,String>=load_encrypted("hostkeys.bin")?.unwrap_or_default(); if let Some(expected)=known.get(&id) {if expected!=&fingerprint{return Err("The server's SSH host key has changed. Connection refused.".into())}} else {known.insert(id,fingerprint); save_encrypted("hostkeys.bin",&known)?;}
  if !settings.key.trim().is_empty(){session.userauth_pubkey_file(&settings.username,None,Path::new(&settings.key),if settings.passphrase.is_empty(){None}else{Some(&settings.passphrase)}).map_err(|e|format!("Private-key authentication failed: {e}"))?} else {session.userauth_password(&settings.username,&settings.password).map_err(|e|format!("Password authentication failed: {e}"))?} if !session.authenticated(){return Err("SFTP authentication failed.".into())} Ok(session)
 }
@@ -64,13 +64,16 @@ impl Write for RemoteFile<'_>{fn write(&mut self,buf:&[u8])->std::io::Result<usi
 impl RemoteFile<'_>{fn close(&mut self)->std::io::Result<()>{match self{Self::Password(f)=>f.close().map_err(std::io::Error::other),Self::OpenSsh(f)=>f.close()}}}
 impl RemoteSftp{
  fn connect(settings:&SftpSettings)->Result<Self,String>{if !settings.key.trim().is_empty()||settings.password.is_empty(){crate::openssh::OpenSftp::connect(settings).map(Self::OpenSsh)}else{let session=connect(settings)?;session.sftp().map(Self::Password).map_err(|e|format!("SFTP setup failed: {e}"))}}
- fn open<'a>(&'a mut self,path:&str)->Result<RemoteFile<'a>,RemoteOpenError>{match self{Self::Password(sftp)=>sftp.open_mode(Path::new(path),OpenFlags::WRITE|OpenFlags::CREATE|OpenFlags::EXCLUSIVE,0o644,OpenType::File).map(RemoteFile::Password).map_err(|e|RemoteOpenError{exists:e.code()==ssh2::ErrorCode::SFTP(11),message:e.to_string()}),Self::OpenSsh(sftp)=>{let handle=sftp.open(path).map_err(|e|RemoteOpenError{exists:e.exists,message:e.message})?;Ok(RemoteFile::OpenSsh(sftp.writer(handle)))}}}
+ fn open<'a>(&'a mut self,path:&str)->Result<RemoteFile<'a>,RemoteOpenError>{match self{Self::Password(sftp)=>sftp.open_mode(Path::new(path),OpenFlags::WRITE|OpenFlags::CREATE|OpenFlags::EXCLUSIVE,0o644,OpenType::File).map(RemoteFile::Password).map_err(|e|{let exists=e.code()==ssh2::ErrorCode::SFTP(11)||(e.code()==ssh2::ErrorCode::SFTP(4)&&sftp.stat(Path::new(path)).is_ok());RemoteOpenError{exists,message:e.to_string()}}),Self::OpenSsh(sftp)=>{let handle=sftp.open(path).map_err(|e|RemoteOpenError{exists:e.exists,message:e.message})?;Ok(RemoteFile::OpenSsh(sftp.writer(handle)))}}}
  fn remove(&mut self,path:&str)->Result<(),String>{match self{Self::Password(sftp)=>sftp.unlink(Path::new(path)).map_err(|e|e.to_string()),Self::OpenSsh(sftp)=>sftp.remove(path).map_err(|e|e.to_string())}}
+ fn replace(&mut self,settings:&SftpSettings,source:&str,destination:&str)->Result<(),String>{match self{Self::Password(_)=>crate::openssh::replace_with_password(settings,source,destination),Self::OpenSsh(sftp)=>sftp.replace(source,destination).map_err(|e|e.to_string())}}
 }
 pub(crate) fn delete_remote_file(settings:&SftpSettings,name:&str)->Result<(),String>{if name.is_empty()||name=="."||name==".."||name.contains(['/','\\'])||settings.directory.trim().is_empty(){return Err("Invalid remote file path".into())}let path=format!("{}/{}",settings.directory.trim_end_matches('/'),name);RemoteSftp::connect(settings)?.remove(&path).map_err(|e|format!("Could not delete remote file: {e}"))}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
 pub(crate) enum UploadName { Random(String), Original(String) }
 pub(crate) const UPLOAD_CANCELLED:&str="Upload cancelled.";
+fn alternate_name(settings:&FilenameSettings,name:&str)->Result<String,String>{let extension=match name.rfind('.') {Some(i) if i>0&&i+1<name.len()=>&name[i+1..],_=>""};let mut generated=make_name(settings,extension)?;if extension.is_empty(){generated.pop();}Ok(generated)}
+fn public_file_url(base:&str,name:&str)->Result<String,String>{let mut url=url::Url::parse(base).map_err(|_|"Invalid public URL")?;if !url.path().ends_with('/') {let path=format!("{}/",url.path());url.set_path(&path)}url.set_query(None);url.set_fragment(None);url.path_segments_mut().map_err(|_|"Invalid public URL")?.pop_if_empty().push(name);Ok(url.to_string())}
 fn cancelled(flag:&Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)->bool{flag.as_ref().is_some_and(|f|f.load(std::sync::atomic::Ordering::Acquire))}
 struct ProgressWriter<W> {inner:W, progress:Option<crate::tray::UploadProgress>,cancelled:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>}
 impl<W:Write> Write for ProgressWriter<W> {fn write(&mut self,buf:&[u8])->std::io::Result<usize> {if cancelled(&self.cancelled){return Err(std::io::Error::other(UPLOAD_CANCELLED))}let written=self.inner.write(buf)?;if let Some(progress)=&mut self.progress {progress.advance(written);}Ok(written)}fn flush(&mut self)->std::io::Result<()> {if cancelled(&self.cancelled){return Err(std::io::Error::other(UPLOAD_CANCELLED))}self.inner.flush()}}
@@ -88,6 +91,7 @@ pub(crate) fn run_upload(settings:SftpSettings,mut input:impl Read+Seek,naming:U
  settings.upload.validate()?;
  if !test { let u=url::Url::parse(&settings.url).map_err(|_|"Enter a valid public URL, including https://.")?;if u.scheme()!="https"&&u.scheme()!="http"{return Err("Public URL must start with http:// or https://.".into())} }
  let fixed_name=match &naming {UploadName::Original(name)=>{if name.is_empty()||name=="."||name==".."||name.contains(['/', '\\']){return Err("The copied file has an invalid filename.".into())}Some(name.clone())},_=>None};
+ let can_ask=progress_app.is_some();let mut use_alternate=false;let mut replace_target:Option<String>=None;
  let upload_size=progress_app.as_ref().map(|(_,total)|*total).or(if test{Some(0)}else{None});let history_app=progress_app.as_ref().map(|(app,_)|app.clone());let mut progress=progress_app.map(|(app,total)|crate::tray::UploadProgress::new(app,total,queue_id.clone()));let flag=progress.as_ref().map(|p|p.cancellation_flag());
  let max_retries=if test{0}else{settings.upload.max_retries};
  let mut attempt=0;
@@ -97,9 +101,9 @@ pub(crate) fn run_upload(settings:SftpSettings,mut input:impl Read+Seek,naming:U
   input.seek(SeekFrom::Start(0)).map_err(|e|format!("Could not restart upload data: {e}"))?;
   let outcome=(||->Result<(String,u64),AttemptError>{
    let mut sftp=RemoteSftp::connect(&settings).map_err(AttemptError::retry)?;if cancelled(&flag){return Err(AttemptError::terminal(UPLOAD_CANCELLED))}
-   for _ in 0..10 {
+   for _ in 0..10000 {
     if cancelled(&flag){return Err(AttemptError::terminal(UPLOAD_CANCELLED))}
-    let name=match &fixed_name {Some(name)=>name.clone(),None=>match &naming{UploadName::Random(ext)=>make_name(&settings.filename,ext).map_err(AttemptError::terminal)?,_=>unreachable!()}};
+    let name=if replace_target.is_some(){format!(".serashot-{}",make_name(&FilenameSettings{pattern:"************".into()},"tmp").map_err(AttemptError::terminal)?)}else{match &fixed_name {Some(name) if use_alternate=>alternate_name(&settings.filename,name).map_err(AttemptError::terminal)?,Some(name)=>name.clone(),None=>match &naming{UploadName::Random(ext)=>make_name(&settings.filename,ext).map_err(AttemptError::terminal)?,_=>unreachable!()}}};
     let path=format!("{}/{}",settings.directory.trim_end_matches('/'),name);
     match sftp.open(&path) {
      Ok(file)=>{
@@ -110,10 +114,12 @@ pub(crate) fn run_upload(settings:SftpSettings,mut input:impl Read+Seek,naming:U
        return Err(AttemptError::retry(format!("Upload failed: {}",copy.err().or_else(||close.err()).unwrap_or_else(||std::io::Error::other("Unknown error")))))
       }};
       if test{sftp.remove(&path).map_err(|e|AttemptError::terminal(format!("Upload succeeded, but test file cleanup failed: {e}")))?;return Ok((name,written))}
+      if let Some(target)=replace_target.as_ref(){if let Err(error)=sftp.replace(&settings,&path,target){let cleanup=sftp.remove(&path);return Err(AttemptError::terminal(match cleanup{Ok(())=>format!("Could not confirm file replacement; check the server: {error}"),Err(cleanup)=>format!("Could not confirm file replacement; check the server. Temporary file {path} could not be removed: {cleanup}. Replacement error: {error}")}))}return Ok((fixed_name.as_ref().unwrap().clone(),written))}
       return Ok((name,written))
      }
-     Err(e) if e.exists&&fixed_name.is_none()=>continue,
-     Err(e) if e.exists=>return Err(AttemptError::terminal(format!("Could not create remote file (it may already exist): {}",e.message))),
+     Err(e) if e.exists&&(fixed_name.is_none()||replace_target.is_some())=>continue,
+     Err(e) if e.exists&&use_alternate=>continue,
+     Err(e) if e.exists=>{if !can_ask{return Err(AttemptError::terminal(format!("Could not create remote file (it may already exist): {}",e.message)))}let app=history_app.as_ref().unwrap();let original=fixed_name.as_ref().unwrap();let url=public_file_url(&settings.url,original).map_err(AttemptError::terminal)?;match crate::conflict::ask(app,original,&url,flag.as_deref()).map_err(AttemptError::terminal)?{crate::conflict::Choice::Overwrite=>replace_target=Some(path),crate::conflict::Choice::Rename=>use_alternate=true,crate::conflict::Choice::Cancel=>return Err(AttemptError::terminal(UPLOAD_CANCELLED))}continue},
      Err(e)=>return Err(AttemptError::retry(format!("Could not create remote file: {}",e.message))),
     }
    }
@@ -127,7 +133,7 @@ pub(crate) fn run_upload(settings:SftpSettings,mut input:impl Read+Seek,naming:U
  };
  if let Some(p)=progress.as_ref(){let _=p.finish();}
  if test{return Ok("Upload succeeded; the temporary test file was removed.".into())}
- let mut base=url::Url::parse(&settings.url).map_err(|_|"Invalid public URL")?;if !base.path().ends_with('/') {let p=format!("{}/",base.path());base.set_path(&p)}base.set_query(None);base.set_fragment(None);base.path_segments_mut().map_err(|_|"Invalid public URL")?.pop_if_empty().push(&name);let link=base.to_string();if let Some(app)=history_app{if let Err(error)=crate::history::record(&app,name,link.clone(),written,&settings){use tauri::Emitter;let _=app.emit("upload-history-error",format!("Upload succeeded, but history could not be saved: {error}"));}}Ok(link)
+ let link=public_file_url(&settings.url,&name)?;if let Some(app)=history_app{if let Err(error)=crate::history::record(&app,name,link.clone(),written,&settings){use tauri::Emitter;let _=app.emit("upload-history-error",format!("Upload succeeded, but history could not be saved: {error}"));}}Ok(link)
 }
 
 #[cfg(test)] fn upload(settings:SftpSettings,bytes:Vec<u8>,test:bool)->Result<String,String> {upload_data(settings,Cursor::new(bytes),UploadName::Random("png".into()),test)}
@@ -150,6 +156,8 @@ pub(crate) fn run_upload(settings:SftpSettings,mut input:impl Read+Seek,naming:U
  Ok(())
 }
 #[cfg(test)] mod tests {
+ #[test] fn alternate_file_names_use_the_configured_pattern_and_keep_extensions(){let settings=super::FilenameSettings{pattern:"A9a9".into()};for (original,extension) in [("photo.PNG",Some("PNG")),("archive.tar.gz",Some("gz")),("README",None),(".env",None)]{let name=super::alternate_name(&settings,original).unwrap();let stem=if let Some(extension)=extension{name.strip_suffix(&format!(".{extension}")).unwrap()}else{name.as_str()};let bytes=stem.as_bytes();assert_eq!(bytes.len(),4);assert!(bytes[0].is_ascii_uppercase());assert!(bytes[1].is_ascii_digit());assert!(bytes[2].is_ascii_lowercase());assert!(bytes[3].is_ascii_digit());}}
+ #[test] fn conflict_url_matches_upload_url_and_encodes_filename(){assert_eq!(super::public_file_url("https://example.test/uploads?old=1#fragment","a #é.png").unwrap(),"https://example.test/uploads/a%20%23%C3%A9.png");}
  use super::*;
  #[test] fn automatic_retries_reconnect_the_configured_number_of_times(){
   use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
