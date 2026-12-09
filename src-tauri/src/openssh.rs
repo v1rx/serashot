@@ -19,6 +19,11 @@ fn status(data:&[u8])->io::Result<(u32,String)>{let code=read_u32(data,4)?;let m
 fn response_error(code:u32,message:&str)->io::Error{io::Error::other(if message.is_empty(){format!("SFTP error {code}")}else{format!("SFTP error {code}: {message}")})}
 
 pub struct OpenSftp {child:Option<Child>,input:Box<dyn Write+Send>,output:Box<dyn Read+Send>,errors:Arc<Mutex<Vec<u8>>>,stderr_thread:Option<thread::JoinHandle<()>>,next_id:u32}
+pub(crate) fn replace_with_password(settings:&SftpSettings,source:&str,destination:&str)->Result<(),String>{
+ let ssh=crate::sftp::connect(settings)?;let mut channel=ssh.channel_session().map_err(|e|e.to_string())?;channel.subsystem("sftp").map_err(|e|e.to_string())?;
+ let mut session=OpenSftp{child:None,input:Box::new(channel.clone()),output:Box::new(channel),errors:Arc::new(Mutex::new(Vec::new())),stderr_thread:None,next_id:1};
+ send_packet(&mut session.input,1,&3u32.to_be_bytes()).map_err(|e|e.to_string())?;let(kind,data)=receive_packet(&mut session.output).map_err(|e|e.to_string())?;if kind!=2||read_u32(&data,0).map_err(|e|e.to_string())?!=3{return Err("Server does not support SFTP version 3".into())}session.replace(source,destination).map_err(|e|e.to_string())
+}
 impl OpenSftp {
  pub fn connect(settings:&SftpSettings)->Result<Self,String>{
   let host=settings.host.trim();if host.is_empty()||host.starts_with('-')||host.contains(['\r','\n','\0']){return Err("Enter a valid SFTP host.".into())}
@@ -38,6 +43,7 @@ impl OpenSftp {
  pub fn open(&mut self,path:&str)->Result<Vec<u8>,OpenError>{let mut body=Vec::new();put_string(&mut body,path.as_bytes()).map_err(OpenError::io)?;put_u32(&mut body,2|8|32);put_u32(&mut body,4);put_u32(&mut body,0o644);let(kind,data)=self.request_response(3,&body).map_err(OpenError::io)?;if kind==HANDLE{return read_string(&data,4).map(|h|h.to_vec()).map_err(OpenError::io)}if kind!=STATUS{return Err(OpenError::io(io::Error::other("Unexpected SFTP open response")))}let(code,msg)=status(&data).map_err(OpenError::io)?;let exists=code==11||(code==4&&self.exists(path).unwrap_or(false));Err(OpenError{exists,message:response_error(code,&msg).to_string()})}
  fn exists(&mut self,path:&str)->io::Result<bool>{let mut body=Vec::new();put_string(&mut body,path.as_bytes())?;let(kind,data)=self.request_response(7,&body)?;if kind==ATTRS{return Ok(true)}if kind==STATUS{let(code,_)=status(&data)?;if code==2{return Ok(false)}}Err(io::Error::other("Could not check remote file"))}
  pub fn remove(&mut self,path:&str)->io::Result<()>{let mut body=Vec::new();put_string(&mut body,path.as_bytes())?;self.status_request(13,&body)}
+ pub fn replace(&mut self,source:&str,destination:&str)->io::Result<()>{let mut body=Vec::new();put_string(&mut body,b"posix-rename@openssh.com")?;put_string(&mut body,source.as_bytes())?;put_string(&mut body,destination.as_bytes())?;self.status_request(200,&body)}
  fn status_request(&mut self,kind:u8,body:&[u8])->io::Result<()>{let(kind,data)=self.request_response(kind,body)?;if kind!=STATUS{return Err(io::Error::other("Unexpected SFTP status response"))}let(code,msg)=status(&data)?;if code==0{Ok(())}else{Err(response_error(code,&msg))}}
  pub fn writer<'a>(&'a mut self,handle:Vec<u8>)->RemoteWriter<'a>{RemoteWriter{session:self,handle,offset:0,pending:HashSet::new(),closed:false}}
 }
@@ -64,6 +70,12 @@ mod tests {
  impl Read for PipeRead{fn read(&mut self,out:&mut[u8])->io::Result<usize>{if out.is_empty(){return Ok(0)}loop{let n=self.buffer.read(out)?;if n>0{return Ok(n)}match self.rx.recv(){Ok(bytes)=>self.buffer=std::io::Cursor::new(bytes),Err(_)=>return Ok(0)}}}}
  struct PipeWrite(std::sync::mpsc::Sender<Vec<u8>>);
  impl Write for PipeWrite{fn write(&mut self,data:&[u8])->io::Result<usize>{self.0.send(data.to_vec()).map_err(|_|io::Error::other("pipe closed"))?;Ok(data.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+ #[test]
+ fn detects_existing_file_and_requests_atomic_replace(){
+  let(to_server,server_rx)=std::sync::mpsc::channel();let(to_client,client_rx)=std::sync::mpsc::channel();
+  let server=thread::spawn(move||{let mut input=PipeRead{rx:server_rx,buffer:std::io::Cursor::new(Vec::new())};let mut output=PipeWrite(to_client);for expected in [3u8,7,200]{let(kind,data)=receive_packet(&mut input).unwrap();assert_eq!(kind,expected);let id=read_u32(&data,0).unwrap();let mut reply=Vec::new();put_u32(&mut reply,id);match kind{3=>{put_u32(&mut reply,4);put_string(&mut reply,b"Failure").unwrap();send_packet(&mut output,STATUS,&reply).unwrap()},7=>{put_u32(&mut reply,0);send_packet(&mut output,ATTRS,&reply).unwrap()},200=>{let extension=read_string(&data,4).unwrap();assert_eq!(extension,b"posix-rename@openssh.com");let source_at=8+extension.len();let source=read_string(&data,source_at).unwrap();assert_eq!(source,b"/uploads/.tmp");assert_eq!(read_string(&data,source_at+4+source.len()).unwrap(),b"/uploads/file.png");put_u32(&mut reply,0);put_string(&mut reply,b"").unwrap();send_packet(&mut output,STATUS,&reply).unwrap()},_=>unreachable!()}}});
+  let mut session=OpenSftp{child:None,input:Box::new(PipeWrite(to_server)),output:Box::new(PipeRead{rx:client_rx,buffer:std::io::Cursor::new(Vec::new())}),errors:Arc::new(Mutex::new(Vec::new())),stderr_thread:None,next_id:1};let error=session.open("/uploads/file.png").err().expect("existing file must fail exclusive open");assert!(error.exists);session.replace("/uploads/.tmp","/uploads/file.png").unwrap();server.join().unwrap();
+ }
  #[test]
  fn pipelined_upload_closes_and_removes_file(){
   let(to_server,server_rx)=std::sync::mpsc::channel();let(to_client,client_rx)=std::sync::mpsc::channel();let(finished_tx,finished_rx)=std::sync::mpsc::channel();
